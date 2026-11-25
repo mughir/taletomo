@@ -72,24 +72,15 @@ class GenerationPipeline:
 
         try:
             chapter = Chapter.objects.get(id=job.target_chapter_id)
+            if chapter.status == Chapter.Status.LOCKED:
+                raise ValueError(f"Chapter {chapter.chapter_number} is locked and cannot be re-rolled.")
             project = chapter.project
 
             # Resolve adapter scoped to user/project
             adapter = custom_adapter or ProviderGateway.get_adapter(user=job.user, project=project)
 
             # Query model profile context limit (supports 250k profiles)
-            model_name = "mock-drafting-v1"
-            context_limit = 128000
-            model_profile: dict = {}
-            if hasattr(adapter, "config") and adapter.config:
-                if hasattr(adapter.config, "get_model_for_task"):
-                    model_name = adapter.config.get_model_for_task("drafting")
-                else:
-                    model_name = getattr(adapter.config, "default_drafting_model", "mock-drafting-v1")
-                context_limit = adapter.config.get_model_context_limit(model_name)
-                profiles = adapter.config.model_profiles
-                if isinstance(profiles, dict):
-                    model_profile = profiles.get(model_name) or {}
+            model_name, context_limit, model_profile = cls._resolve_drafting_model(adapter)
 
             # Size the output window from the chapter's word target so long
             # chapters are not truncated and short ones do not over-reserve.
@@ -372,16 +363,37 @@ class GenerationPipeline:
             heartbeat.stop()
             job.release_lease(worker_id)
 
+    @staticmethod
+    def _resolve_drafting_model(adapter: BaseProviderAdapter) -> tuple[str, int, dict]:
+        """Resolves drafting model name, context limit, and model profile from an adapter."""
+        model_name = "mock-drafting-v1"
+        context_limit = 128000
+        model_profile: dict = {}
+        if hasattr(adapter, "config") and adapter.config:
+            if hasattr(adapter.config, "get_model_for_task"):
+                candidate = adapter.config.get_model_for_task("drafting")
+                if isinstance(candidate, str):
+                    model_name = candidate
+            else:
+                candidate = getattr(adapter.config, "default_drafting_model", "mock-drafting-v1")
+                if isinstance(candidate, str):
+                    model_name = candidate
+            if hasattr(adapter.config, "get_model_context_limit"):
+                context_limit = adapter.config.get_model_context_limit(model_name)
+            profiles = getattr(adapter.config, "model_profiles", None)
+            if isinstance(profiles, dict):
+                model_profile = profiles.get(model_name) or {}
+        return model_name, context_limit, model_profile
+
     @classmethod
-    def execute_scene_reroll(
+    def _prepare_scene_reroll_prompt(
         cls,
         chapter: Chapter,
         scene_order: int,
-        custom_instruction: str = "",
-        custom_adapter: Optional[BaseProviderAdapter] = None,
-        user: Optional[Any] = None,
-    ) -> DraftArtifact:
-        """Surgically re-drafts a single scene using bidirectional sandwich context and splices it into a new draft artifact."""
+        custom_instruction: str,
+        model_profile: dict,
+    ) -> tuple[str, str, int, int, list[str], Optional[DraftArtifact]]:
+        """Builds the sandwich-context prompt and returns (system_prompt, full_prompt, output_tokens, idx, existing_chunks, active_draft)."""
         project = chapter.project
         chapter_plan = getattr(chapter, "plan", None)
         if not chapter_plan:
@@ -394,24 +406,6 @@ class GenerationPipeline:
         all_scenes = list(chapter_plan.scenes.all().order_by("scene_order"))
         total_scenes = len(all_scenes)
 
-        act_user = user or project.owner
-        adapter = custom_adapter or ProviderGateway.get_adapter(user=act_user, project=project)
-
-        model_name = "mock-drafting-v1"
-        model_profile: dict = {}
-        if hasattr(adapter, "config") and adapter.config:
-            if hasattr(adapter.config, "get_model_for_task"):
-                candidate = adapter.config.get_model_for_task("drafting")
-                if isinstance(candidate, str):
-                    model_name = candidate
-            else:
-                candidate = getattr(adapter.config, "default_drafting_model", "mock-drafting-v1")
-                if isinstance(candidate, str):
-                    model_name = candidate
-            profiles = adapter.config.model_profiles
-            if isinstance(profiles, dict):
-                model_profile = profiles.get(model_name) or {}
-
         active_draft = (
             DraftArtifact.objects.filter(id=chapter.active_draft_id).first()
             if chapter.active_draft_id
@@ -419,9 +413,9 @@ class GenerationPipeline:
         )
         existing_prose = active_draft.prose_content if active_draft else ""
 
-        SCENE_DELIM = "\n\n* * *\n\n"
-        if SCENE_DELIM in existing_prose:
-            existing_chunks = existing_prose.split(SCENE_DELIM)
+        scene_delim = "\n\n* * *\n\n"
+        if scene_delim in existing_prose:
+            existing_chunks = existing_prose.split(scene_delim)
         elif existing_prose.strip():
             existing_chunks = [existing_prose]
         else:
@@ -480,19 +474,24 @@ class GenerationPipeline:
 
         prompt_parts.append(f"\nWrite only the narrative prose for Scene {target_scene.scene_order}:")
         full_prompt = "\n\n".join(prompt_parts)
+        return system_prompt, full_prompt, output_tokens, idx, existing_chunks, active_draft
 
-        resp = adapter.generate_text(
-            prompt=full_prompt,
-            system_prompt=system_prompt,
-            model=model_name,
-            max_tokens=output_tokens,
-        )
-        new_scene_prose = resp.content.strip()
-
-        existing_chunks[idx] = new_scene_prose
+    @classmethod
+    def _splice_and_save_reroll(
+        cls,
+        chapter: Chapter,
+        idx: int,
+        existing_chunks: list[str],
+        new_scene_prose: str,
+        model_name: str,
+        active_draft: Optional[DraftArtifact],
+    ) -> DraftArtifact:
+        """Splices the regenerated scene into the chapter prose and persists a new DraftArtifact."""
+        scene_delim = "\n\n* * *\n\n"
+        existing_chunks[idx] = new_scene_prose.strip()
         while existing_chunks and not existing_chunks[-1].strip():
             existing_chunks.pop()
-        composite_prose = SCENE_DELIM.join(existing_chunks).strip()
+        composite_prose = scene_delim.join(existing_chunks).strip()
         word_count = len(composite_prose.split())
 
         with transaction.atomic():
@@ -516,9 +515,48 @@ class GenerationPipeline:
             chapter.current_word_count = word_count
             chapter.save(update_fields=["status", "active_draft_id", "current_word_count", "updated_at"])
 
+        return new_draft
+
+    @classmethod
+    def execute_scene_reroll(
+        cls,
+        chapter: Chapter,
+        scene_order: int,
+        custom_instruction: str = "",
+        custom_adapter: Optional[BaseProviderAdapter] = None,
+        user: Optional[Any] = None,
+    ) -> DraftArtifact:
+        """Surgically re-drafts a single scene using bidirectional sandwich context and splices it into a new draft artifact."""
+        project = chapter.project
+        act_user = user or project.owner
+        adapter = custom_adapter or ProviderGateway.get_adapter(user=act_user, project=project)
+        model_name, _context_limit, model_profile = cls._resolve_drafting_model(adapter)
+
+        system_prompt, full_prompt, output_tokens, idx, existing_chunks, active_draft = cls._prepare_scene_reroll_prompt(
+            chapter=chapter,
+            scene_order=scene_order,
+            custom_instruction=custom_instruction,
+            model_profile=model_profile,
+        )
+
+        resp = adapter.generate_text(
+            prompt=full_prompt,
+            system_prompt=system_prompt,
+            model=model_name,
+            max_tokens=output_tokens,
+        )
+        new_draft = cls._splice_and_save_reroll(
+            chapter=chapter,
+            idx=idx,
+            existing_chunks=existing_chunks,
+            new_scene_prose=resp.content,
+            model_name=model_name,
+            active_draft=active_draft,
+        )
+
         ContinuityChecker.check_and_persist(
             chapter=chapter,
-            prose=composite_prose,
+            prose=new_draft.prose_content,
             draft_id=str(new_draft.id),
             adapter=adapter,
         )
@@ -531,3 +569,184 @@ class GenerationPipeline:
             logger.exception("Canon extraction during scene re-roll failed (non-fatal)")
 
         return new_draft
+
+    @classmethod
+    def execute_scene_reroll_job(
+        cls,
+        job: GenerationJob,
+        worker_id: str = "worker-default",
+        custom_adapter: Optional[BaseProviderAdapter] = None,
+        lease_seconds: int = 90,
+        heartbeat_interval: Optional[float] = None,
+    ) -> Optional[DraftArtifact]:
+        """Durable async scene re-roll with row lease, heartbeat, and budget governance."""
+        if not job.acquire_lease(worker_id=worker_id, duration_seconds=lease_seconds):
+            raise LeaseAcquisitionError(
+                f"Lease acquisition failed for job {job.id}: currently held by worker {job.lease_worker_id}"
+            )
+
+        heartbeat = LeaseHeartbeat(
+            job,
+            worker_id=worker_id,
+            interval_seconds=heartbeat_interval if heartbeat_interval is not None else max(1.0, lease_seconds / 3),
+        )
+        heartbeat.start()
+
+        reservation = None
+        attempt = None
+
+        try:
+            chapter = Chapter.objects.get(id=job.target_chapter_id)
+            if chapter.status == Chapter.Status.LOCKED:
+                raise ValueError(f"Chapter {chapter.chapter_number} is locked and cannot be re-rolled.")
+            project = chapter.project
+            params = job.parameters or {}
+            scene_order = int(params.get("scene_order", 1))
+            custom_instruction = str(params.get("custom_instruction", ""))
+
+            adapter = custom_adapter or ProviderGateway.get_adapter(user=job.user, project=project)
+            model_name, context_limit, model_profile = cls._resolve_drafting_model(adapter)
+
+            system_prompt, full_prompt, output_tokens, idx, existing_chunks, active_draft = cls._prepare_scene_reroll_prompt(
+                chapter=chapter,
+                scene_order=scene_order,
+                custom_instruction=custom_instruction,
+                model_profile=model_profile,
+            )
+
+            job.refresh_from_db()
+            if job.status == JobStatus.CANCELLED:
+                logger.info(f"Job {job.id} was cancelled before provider call.")
+                return None
+
+            input_tokens = max(1, len(f"{system_prompt}\n{full_prompt}") // 4)
+            estimated_cost = cls._estimate_reservation_cost(
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                model_profile=model_profile,
+            )
+
+            if hasattr(adapter, "config") and hasattr(adapter.config, "check_budget_limits"):
+                allowed, reason = adapter.config.check_budget_limits(
+                    estimated_cost_usd=estimated_cost, user=job.user
+                )
+                if not allowed:
+                    job.status = JobStatus.FAILED
+                    job.stage = "Spending limit reached"
+                    job.error_message = reason
+                    job.save(update_fields=["status", "stage", "error_message", "updated_at"])
+                    return None
+
+            reservation = BudgetReservation.objects.create(
+                user=job.user,
+                project_id=project.id,
+                job_id=job.id,
+                reserved_tokens=min(context_limit, input_tokens + output_tokens),
+                reserved_cost_usd=estimated_cost,
+            )
+
+            job.status = JobStatus.GENERATING
+            job.stage = f"Re-rolling Scene {scene_order}"
+            job.progress_pct = 40
+            job.save(update_fields=["status", "stage", "progress_pct", "updated_at"])
+
+            attempt = JobAttempt.objects.create(
+                job=job,
+                attempt_number=job.attempts.count() + 1,
+                outcome="started",
+            )
+
+            try:
+                resp = adapter.generate_text(
+                    prompt=full_prompt,
+                    system_prompt=system_prompt,
+                    model=model_name,
+                    max_tokens=output_tokens,
+                )
+            except Exception as exc:
+                if getattr(exc, "ambiguous_outcome", False):
+                    job.error_details = {
+                        **(job.error_details or {}),
+                        "unknown_outcome": True,
+                        "error": str(exc),
+                    }
+                    job.save(update_fields=["error_details", "updated_at"])
+                raise
+
+            total_tokens = int(getattr(resp, "total_tokens", 0) or 0)
+            total_cost = Decimal(str(getattr(resp, "cost_usd", 0) or 0))
+            provider_id = str(getattr(resp, "provider_request_id", "") or "")
+
+            attempt.outcome = "completed"
+            attempt.provider_request_id = provider_id
+            attempt.save(update_fields=["outcome", "provider_request_id"])
+
+            if reservation:
+                reservation.reconcile(tokens_used=total_tokens, cost_usd=total_cost)
+
+            new_draft = cls._splice_and_save_reroll(
+                chapter=chapter,
+                idx=idx,
+                existing_chunks=existing_chunks,
+                new_scene_prose=resp.content,
+                model_name=model_name,
+                active_draft=active_draft,
+            )
+
+            quantized_cost = total_cost.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+            job.draft_artifact = new_draft
+            job.confirmed_tokens = total_tokens
+            job.confirmed_cost = quantized_cost
+            job.save(update_fields=["draft_artifact", "confirmed_tokens", "confirmed_cost", "updated_at"])
+
+            job.status = JobStatus.CHECKING
+            job.stage = "Auditing continuity and world rule integrity"
+            job.progress_pct = 75
+            job.save(update_fields=["status", "stage", "progress_pct", "updated_at"])
+
+            ContinuityChecker.check_and_persist(
+                chapter=chapter,
+                prose=new_draft.prose_content,
+                draft_id=str(new_draft.id),
+                adapter=adapter,
+            )
+
+            job.status = JobStatus.EXTRACTING
+            job.stage = "Extracting proposed canon from re-rolled prose"
+            job.progress_pct = 88
+            job.save(update_fields=["status", "stage", "progress_pct", "updated_at"])
+            try:
+                CanonExtractionService.extract_from_draft(
+                    chapter=chapter, draft=new_draft, adapter=adapter
+                )
+            except Exception:
+                logger.exception("Canon extraction during scene re-roll failed for job %s (non-fatal)", job.id)
+
+            job.status = JobStatus.READY
+            job.stage = f"Scene {scene_order} re-roll complete. Ready for author review."
+            job.progress_pct = 100
+            job.result_url = f"/projects/{project.id}/chapters/{chapter.id}/edit/"
+            job.save(update_fields=["status", "stage", "progress_pct", "result_url", "updated_at"])
+            return new_draft
+
+        except Exception as e:
+            logger.exception("Scene re-roll pipeline failed")
+            if (
+                reservation
+                and reservation.status == BudgetReservation.Status.RESERVED
+                and not (job.error_details or {}).get("unknown_outcome")
+            ):
+                reservation.release()
+            if attempt and attempt.outcome == "started":
+                attempt.outcome = "failed"
+                attempt.error_details = {"error": str(e)}
+                attempt.save(update_fields=["outcome", "error_details"])
+            if job.status != JobStatus.FAILED:
+                job.status = JobStatus.FAILED
+                job.error_message = str(e)
+                job.stage = "Scene re-roll failed"
+                job.save(update_fields=["status", "error_message", "stage", "updated_at"])
+            raise
+        finally:
+            heartbeat.stop()
+            job.release_lease(worker_id)

@@ -85,6 +85,7 @@ class GenerationJob(UUIDModel):
     error_details = models.JSONField(default=dict, blank=True)
 
     target_chapter_id = models.UUIDField(null=True, blank=True)
+    parameters = models.JSONField(default=dict, blank=True)
     draft_artifact = models.ForeignKey(
         DraftArtifact, null=True, blank=True, on_delete=models.SET_NULL, related_name="jobs"
     )

@@ -129,3 +129,113 @@ def test_chekhov_gun_item_link_and_breadcrumbs(db, django_user_model, client):
     assert b"Foreshadowing &amp; Chekhov's Gun Matrix" in resp_view.content
     assert b"The Secret of the Obsidian Dagger" in resp_view.content
     assert b"Obsidian Dagger" in resp_view.content
+
+
+@pytest.mark.django_db
+def test_json_backup_restore_foreshadowing_matrix_parity(db, django_user_model):
+    """JSON backup and restore must preserve dormancy_threshold, last_mentioned_chapter, breadcrumbs, and Item.plot_thread."""
+    from taletomo.exporting.services import ExportService
+
+    user = django_user_model.objects.create_user(username="backup_matrix_user", password="password")
+    project = Project.objects.create(owner=user, title="Matrix Backup Novel")
+    thread = PlotThread.objects.create(
+        project=project,
+        title="The Shattered Crown",
+        setup_chapter=1,
+        last_mentioned_chapter=6,
+        dormancy_threshold=4,
+    )
+    Item.objects.create(
+        project=project,
+        name="Crown Shard",
+        description="A jagged piece of gold.",
+        plot_thread=thread,
+    )
+    PlotThreadBreadcrumb.objects.create(
+        project=project,
+        plot_thread=thread,
+        chapter_number=6,
+        breadcrumb_type=PlotThreadBreadcrumb.BreadcrumbType.TWIST,
+        description="The shard hums near the throne.",
+    )
+
+    backup = ExportService.export_json_backup(project)
+    restored = ExportService.restore_from_json(owner=user, backup_data=backup)
+
+    restored_thread = restored.plot_threads.get(title="The Shattered Crown")
+    assert restored_thread.last_mentioned_chapter == 6
+    assert restored_thread.dormancy_threshold == 4
+    assert restored_thread.breadcrumbs.count() == 1
+    bc = restored_thread.breadcrumbs.first()
+    assert bc.breadcrumb_type == PlotThreadBreadcrumb.BreadcrumbType.TWIST
+    assert "hums near the throne" in bc.description
+
+    restored_item = restored.items.get(name="Crown Shard")
+    assert restored_item.plot_thread == restored_thread
+
+
+@pytest.mark.django_db
+def test_auto_thread_mention_and_breadcrumb_detection(db, django_user_model):
+    """CanonExtractionService auto-detects linked Chekhov's gun mentions and CanonService records breadcrumbs + last_mentioned_chapter."""
+    import json
+    from unittest.mock import MagicMock
+    from taletomo.canon.extraction import CanonExtractionService
+    from taletomo.canon.models import ProposedCanonItem
+    from taletomo.canon.services import CanonService
+    from taletomo.generation.models import DraftArtifact, DraftStatus
+    from taletomo.planning.models import ChapterPlan
+
+    user = django_user_model.objects.create_user(username="autothread_user", password="password")
+    project = Project.objects.create(owner=user, title="Auto Thread Novel")
+    ch5 = Chapter.objects.create(project=project, chapter_number=5, title="The Vault", status=Chapter.Status.APPROVED)
+    ChapterPlan.objects.create(chapter=ch5, status=ChapterPlan.Status.APPROVED)
+    thread = PlotThread.objects.create(
+        project=project,
+        title="The Hidden Heir",
+        setup_chapter=1,
+        last_mentioned_chapter=1,
+        dormancy_threshold=3,
+    )
+    Item.objects.create(
+        project=project,
+        name="Signet Ring",
+        description="Royal heirloom.",
+        plot_thread=thread,
+    )
+
+    draft = DraftArtifact.objects.create(
+        chapter=ch5,
+        version_number=1,
+        prose_content="Elara slid the Signet Ring onto her finger and stepped into the torchlit vault.",
+        word_count=15,
+        status=DraftStatus.ACCEPTED,
+    )
+    ch5.active_draft_id = draft.id
+    ch5.save(update_fields=["active_draft_id"])
+
+    adapter = MagicMock()
+    resp = MagicMock()
+    resp.content = json.dumps({"events": [], "claims": [], "threads_updated": [], "character_updates": []})
+    resp.model = "mock-extract"
+    adapter.generate_text.return_value = resp
+
+    proposals = CanonExtractionService.extract_from_draft(ch5, draft, adapter)
+    thread_proposals = [p for p in proposals if p.kind == ProposedCanonItem.Kind.THREAD_UPDATE]
+    assert len(thread_proposals) == 1
+    assert thread_proposals[0].payload["thread_title"] == "The Hidden Heir"
+    assert thread_proposals[0].payload["breadcrumb_type"] == "clue"
+
+    CanonService.commit_chapter_canon(
+        project=project,
+        chapter=ch5,
+        expected_head=project.active_branch_head,
+        events=[],
+        facts=[],
+        actor=user,
+        thread_updates=[thread_proposals[0].payload],
+    )
+
+    thread.refresh_from_db()
+    assert thread.last_mentioned_chapter == 5
+    assert thread.breadcrumbs.count() == 1
+    assert thread.breadcrumbs.first().breadcrumb_type == PlotThreadBreadcrumb.BreadcrumbType.CLUE

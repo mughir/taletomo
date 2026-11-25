@@ -2,7 +2,7 @@
 
 **Grow a premise into an epic world.** TaleTomo is a server-rendered Django application for planning, drafting, and continuity governance across long-form serialized fiction.
 
-> **Status (October 1, 2026, WIB):** Full architecture prototype with 10 core expansion engines, interactive Prose Co-Pilot, Character Design & Tracking subsystem, and clean single-responsibility refactoring. The comprehensive test suite passes **174 tests (1 skipped)**. See [System Architecture & Conformance Reference](docs/ARCHITECTURE.md).
+> **Status (November 25, 2026, WIB):** Full modular-monolith architecture with 10 Django apps, Interactive Prose Co-Pilot, Dialogue Voice Guard, Foreshadowing Matrix, Modular Scene Re-Roll, and Distraction-Free Reader Mode with Auto-Pilot. The comprehensive test suite passes **199 tests (1 skipped)**. See [System Architecture & Conformance Reference](docs/ARCHITECTURE.md).
 
 ---
 
@@ -10,18 +10,20 @@
 
 ```mermaid
 flowchart TD
-    subgraph UI["Authoring Interface"]
+    subgraph UI["Authoring & Reading Interface"]
         WebUI["Web Studio (Server-rendered + Vue islands)"]
-        CoPilotDrawer["Interactive Prose Co-Pilot Drawer"]
-        CharDashboard["Dramatis Personae & Relationship Matrix"]
+        CoPilotDrawer["Interactive Prose Co-Pilot & Zen Editor"]
+        ReaderMode["Distraction-Free Reader Mode"]
+        CharDashboard["Dramatis Personae & Foreshadowing Matrix"]
     end
 
     subgraph Core["Core Application Engines"]
         Context["ContextAssembler (Hybrid Dense + Sparse RRF)"]
-        Pipeline["SceneDraftingPipeline (Composite Multi-Scene Drafting)"]
+        Pipeline["GenerationPipeline (Multi-Scene Drafting & Scene Re-Roll)"]
         CoPilotSvc["ProseCoPilotService (Editorial Rewrites & Word Diffs)"]
-        Continuity["ContinuityChecker (Injury & Mortality Guardrails)"]
-        Extractor["CanonExtractor (Two-Phase Review & Atomic Commits)"]
+        AutoPilot["AutoPilotService (Hands-Off Reader Progression)"]
+        Continuity["ContinuityChecker & DialogueVoiceAuditor"]
+        Extractor["CanonExtractionService (Two-Phase Review & Atomic Commits)"]
         Branching["PlanningService (What-If Timeline Branching)"]
         Export["ExportService (EPUB, DOCX, WebNovel, JSON)"]
     end
@@ -49,13 +51,18 @@ flowchart TD
 - **Hybrid Dense + Sparse Vector Retrieval (RRF):**
   - Combines sparse keyword scoring with vector cosine embeddings via Reciprocal Rank Fusion (RRF).
   - Chronological recency tiebreaking and strict deterministic anti-leakage invariants (preventing future knowledge from leaking into early scenes).
-- **Composite Multi-Scene Drafting Pipeline:**
-  - Slices chapter contracts into granular scene prompts with per-scene token allocations.
-  - Carries rolling narrative context across scenes and executes unified continuity audits on the composite text.
-- **Interactive Prose Co-Pilot & Editorial Engine:**
-  - In-editor editorial directives (`show_not_tell`, `sensory_immersion`, `punch_up_dialogue`, `intensify_tension`, `expand`, `fix_continuity`).
+- **Composite Multi-Scene Drafting & Modular Scene Re-Roll:**
+  - Slices chapter contracts into granular scene prompts with per-scene token allocations and rolling context propagation.
+  - Supports surgical single-scene re-rolls (`execute_scene_reroll`) with bidirectional sandwich context (~250 words before/after).
+- **Interactive Prose Co-Pilot & Zen Editor:**
+  - In-editor editorial directives (`show_not_tell`, `sensory_immersion`, `punch_up_dialogue`, `intensify_tension`, `expand`, `fix_continuity`, `voice_align`, `infill_bridge`), plus Zen Focus Mode and a live word counter.
   - Word-level HTML diff calculation (`<ins>` and `<del>`).
   - Injects character voice guidelines into rewrite prompts to preserve spoken voice consistency.
+- **Dialogue Voice Guard & Foreshadowing Matrix:**
+  - `DialogueExtractor` and `DialogueVoiceAuditor` audit spoken dialogue for formality clashes, anachronisms, third-person violations, and terse cadence mismatches.
+  - `PlotThread` dormancy telemetry, `PlotThreadBreadcrumb` milestones, `Item.plot_thread` Chekhov's Gun tracking, and a visual horizontal matrix (`project_threads_matrix`).
+- **Distraction-Free Reader Mode & Auto-Pilot:**
+  - Dedicated reading view with typography and theme controls, plus `AutoPilotService` for on-demand chapter generation and automatic canon progression.
 - **Story Timeline Branching ("What-If" Timelines):**
   - Diverge stories into parallel realities starting from any chapter.
   - Fully isolates branched projects while cloning bibles, spines, volumes, arcs, canon entities, relationships, items, and historical drafts.
@@ -101,7 +108,7 @@ For background asynchronous drafting, start Redis and a Celery worker:
 ## Verification & Checks
 
 ```bash
-# Run complete test suite (174 passed, 1 skipped)
+# Run complete test suite (199 passed, 1 skipped)
 .venv/Scripts/python.exe -m pytest -q
 
 # System integrity and migration check
@@ -109,7 +116,7 @@ For background asynchronous drafting, start Redis and a Celery worker:
 .venv/Scripts/python.exe manage.py makemigrations --check --dry-run
 ```
 
-- **`pytest`:** **174 passed, 1 skipped** in ~49 s.
+- **`pytest`:** **199 passed, 1 skipped**.
 - **`manage.py check`:** **0 issues identified**.
 - **`makemigrations --check --dry-run`:** **No pending changes**.
 
@@ -117,5 +124,6 @@ For background asynchronous drafting, start Redis and a Celery worker:
 
 ## Documentation Links
 
+- [Step-by-Step Usage Guideline](docs/USAGE_GUIDE.md)
 - [System Architecture, Subsystems & Diagrams](docs/ARCHITECTURE.md)
 - [Product Requirements Document (PRD)](docs/PRD.md)

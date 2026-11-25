@@ -1,3 +1,4 @@
+import re
 from typing import Any, Dict, List, Optional
 from django.db import transaction
 from taletomo.canon.models import (
@@ -5,6 +6,7 @@ from taletomo.canon.models import (
     Character,
     Location,
     PlotThread,
+    PlotThreadBreadcrumb,
     StoryEvent,
     StorySnapshot,
     TruthScope,
@@ -153,6 +155,15 @@ class CanonService:
             )
 
         # 3.5 Apply approved plot-thread updates extracted from prose
+        updated_thread_ids = set()
+        breadcrumb_op_map = {
+            "open": PlotThreadBreadcrumb.BreadcrumbType.CLUE,
+            "reopen": PlotThreadBreadcrumb.BreadcrumbType.CLUE,
+            "reinforce": PlotThreadBreadcrumb.BreadcrumbType.CLUE,
+            "advance": PlotThreadBreadcrumb.BreadcrumbType.PROGRESSION,
+            "close": PlotThreadBreadcrumb.BreadcrumbType.PAYOFF,
+            "resolve": PlotThreadBreadcrumb.BreadcrumbType.PAYOFF,
+        }
         for tu in thread_updates or []:
             title = str(tu.get("thread_title", "")).strip()
             if not title:
@@ -180,10 +191,49 @@ class CanonService:
             if note:
                 entry = f"Ch {chapter.chapter_number}: {note}"
                 thread.notes = f"{thread.notes}\n{entry}" if thread.notes else entry
+                bc_type = tu.get("breadcrumb_type")
+                if bc_type not in PlotThreadBreadcrumb.BreadcrumbType.values:
+                    bc_type = breadcrumb_op_map.get(operation, PlotThreadBreadcrumb.BreadcrumbType.PROGRESSION)
+                if not PlotThreadBreadcrumb.objects.filter(
+                    project=current_project,
+                    plot_thread=thread,
+                    chapter_number=chapter.chapter_number,
+                    description=note,
+                ).exists():
+                    PlotThreadBreadcrumb.objects.create(
+                        project=current_project,
+                        plot_thread=thread,
+                        chapter_number=chapter.chapter_number,
+                        breadcrumb_type=bc_type,
+                        description=note,
+                    )
             if operation in ("close", "resolve") and thread.payoff_chapter is None:
                 thread.payoff_chapter = chapter.chapter_number
-            thread.last_mentioned_chapter = chapter.chapter_number
+            thread.last_mentioned_chapter = max(thread.last_mentioned_chapter, chapter.chapter_number)
             thread.save()
+            updated_thread_ids.add(thread.id)
+
+        # 3.5b Deterministic mention scan on active draft prose to keep dormancy telemetry accurate
+        if chapter.active_draft_id:
+            active_draft = DraftArtifact.objects.filter(id=chapter.active_draft_id).first()
+            prose_text = active_draft.prose_content if active_draft else ""
+            if prose_text:
+                open_threads = PlotThread.objects.filter(
+                    project=current_project,
+                    status__in=[PlotThread.Status.OPEN, PlotThread.Status.PROGRESSING],
+                ).exclude(id__in=updated_thread_ids)
+                for th in open_threads:
+                    if th.last_mentioned_chapter >= chapter.chapter_number:
+                        continue
+                    mentioned = len(th.title) >= 3 and re.search(rf"\b{re.escape(th.title)}\b", prose_text, re.IGNORECASE)
+                    if not mentioned:
+                        for item in th.linked_items.all():
+                            if len(item.name) >= 3 and re.search(rf"\b{re.escape(item.name)}\b", prose_text, re.IGNORECASE):
+                                mentioned = True
+                                break
+                    if mentioned:
+                        th.last_mentioned_chapter = chapter.chapter_number
+                        th.save(update_fields=["last_mentioned_chapter"])
 
         # 3.6 Apply approved character-state updates extracted from prose
         for cu in character_updates or []:

@@ -27,7 +27,10 @@ def generate_chapter_task(self, job_id: str):
 
     worker_id = f"celery-{self.request.id or 'worker'}"
     try:
-        GenerationPipeline.execute_chapter_generation(job, worker_id=worker_id)
+        if job.job_type == "scene_reroll":
+            GenerationPipeline.execute_scene_reroll_job(job, worker_id=worker_id)
+        else:
+            GenerationPipeline.execute_chapter_generation(job, worker_id=worker_id)
     except LeaseAcquisitionError:
         # Another live worker owns this job. Overwriting its status here would
         # clobber a healthy in-flight run (and could double-dispatch work).

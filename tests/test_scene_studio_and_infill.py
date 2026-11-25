@@ -69,7 +69,10 @@ def test_execute_scene_reroll_sandwich_context_and_splicing(db, django_user_mode
 
 
 @pytest.mark.django_db
-def test_chapter_scene_reroll_web_view(db, django_user_model, client):
+def test_chapter_scene_reroll_web_view(db, django_user_model, client, django_capture_on_commit_callbacks):
+    from taletomo.generation.models import GenerationJob, JobStatus
+    from taletomo.providers.models import BudgetReservation
+
     user = django_user_model.objects.create_user(username="testviewreroll", password="password")
     client.force_login(user)
     project = Project.objects.create(owner=user, title="Web Reroll Project")
@@ -95,8 +98,16 @@ def test_chapter_scene_reroll_web_view(db, django_user_model, client):
         "scene_order": 2,
     })
 
-    resp = client.post(url, {"directive": "Make it rain heavily"})
+    with django_capture_on_commit_callbacks(execute=True):
+        resp = client.post(url, {"directive": "Make it rain heavily"})
     assert resp.status_code == 302
+
+    job = GenerationJob.objects.filter(target_chapter_id=chapter.id, job_type="scene_reroll").first()
+    assert job is not None
+    assert job.status == JobStatus.READY
+    assert job.parameters["scene_order"] == 2
+    assert job.parameters["custom_instruction"] == "Make it rain heavily"
+    assert BudgetReservation.objects.filter(job_id=job.id, status=BudgetReservation.Status.RECONCILED).exists()
 
     chapter.refresh_from_db()
     assert chapter.active_draft_id != draft_v1.id

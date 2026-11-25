@@ -12,6 +12,7 @@ from taletomo.canon.models import (
     Item,
     Location,
     PlotThread,
+    PlotThreadBreadcrumb,
     ProposedCanonItem,
     StoryEvent,
     TimelineEvent,
@@ -624,9 +625,21 @@ class ExportService:
                         "status": th.status,
                         "setup_chapter": th.setup_chapter,
                         "payoff_chapter": th.payoff_chapter,
+                        "last_mentioned_chapter": th.last_mentioned_chapter,
+                        "dormancy_threshold": th.dormancy_threshold,
                         "notes": th.notes,
                     }
                     for th in project.plot_threads.all()
+                ],
+                "thread_breadcrumbs": [
+                    {
+                        "plot_thread_title": bc.plot_thread.title,
+                        "chapter_number": bc.chapter_number,
+                        "breadcrumb_type": bc.breadcrumb_type,
+                        "description": bc.description,
+                        "is_discovered": bc.is_discovered,
+                    }
+                    for bc in project.thread_breadcrumbs.select_related("plot_thread").all()
                 ],
                 "facts": [
                     {
@@ -662,8 +675,9 @@ class ExportService:
                         "destroyed_at_chapter": it.destroyed_at_chapter,
                         "current_holder_name": it.current_holder.name if it.current_holder else "",
                         "current_location_name": it.current_location.name if it.current_location else "",
+                        "plot_thread_title": it.plot_thread.title if it.plot_thread else "",
                     }
-                    for it in project.items.select_related("current_holder", "current_location").all()
+                    for it in project.items.select_related("current_holder", "current_location", "plot_thread").all()
                 ],
                 "proposed_items": [
                     {
@@ -953,16 +967,37 @@ class ExportService:
                 is_canon=t.get("is_canon", True),
             )
 
+        thread_title_map: Dict[str, PlotThread] = {}
         for th in canon_data.get("threads", []):
-            PlotThread.objects.create(
+            setup_ch = th.get("setup_chapter") or 1
+            thread_obj = PlotThread.objects.create(
                 project=project,
                 title=th["title"],
-                category=th.get("category", "promise"),
-                status=th.get("status", "open"),
-                setup_chapter=th.get("setup_chapter", 1),
+                category=th.get("category") or "promise",
+                status=th.get("status") or "open",
+                setup_chapter=setup_ch,
                 payoff_chapter=th.get("payoff_chapter", th.get("resolution_chapter")),
-                notes=th.get("notes", ""),
+                last_mentioned_chapter=th.get("last_mentioned_chapter") or setup_ch,
+                dormancy_threshold=th.get("dormancy_threshold") or 10,
+                notes=th.get("notes") or "",
             )
+            thread_title_map[thread_obj.title.strip().lower()] = thread_obj
+
+        for bc in canon_data.get("thread_breadcrumbs", []):
+            th_key = str(bc.get("plot_thread_title") or "").strip().lower()
+            thread_obj = thread_title_map.get(th_key)
+            if thread_obj:
+                bc_type = bc.get("breadcrumb_type")
+                if bc_type not in PlotThreadBreadcrumb.BreadcrumbType.values:
+                    bc_type = PlotThreadBreadcrumb.BreadcrumbType.CLUE
+                PlotThreadBreadcrumb.objects.create(
+                    project=project,
+                    plot_thread=thread_obj,
+                    chapter_number=bc.get("chapter_number") or 1,
+                    breadcrumb_type=bc_type,
+                    description=bc.get("description") or "",
+                    is_discovered=bool(bc.get("is_discovered", True)),
+                )
 
         for ev in canon_data.get("events", []):
             ch_target = chapter_map.get(ev.get("chapter_number"), None)
@@ -998,6 +1033,7 @@ class ExportService:
         for it_data in canon_data.get("items", []):
             h_name = str(it_data.get("current_holder_name", "")).strip().lower()
             l_name = str(it_data.get("current_location_name", "")).strip().lower()
+            pt_title = str(it_data.get("plot_thread_title", "")).strip().lower()
             Item.objects.create(
                 project=project,
                 name=it_data["name"],
@@ -1007,6 +1043,7 @@ class ExportService:
                 destroyed_at_chapter=it_data.get("destroyed_at_chapter"),
                 current_holder=char_name_map.get(h_name),
                 current_location=loc_name_map.get(l_name),
+                plot_thread=thread_title_map.get(pt_title),
             )
 
         for p in canon_data.get("proposed_items", []):

@@ -1269,9 +1269,7 @@ def chapter_copilot_api(request, project_id, chapter_id):
 @login_required
 @require_POST
 def chapter_scene_reroll(request, project_id, chapter_id, scene_order):
-    """Surgically re-drafts a single scene in the chapter using sandwich context."""
-    from taletomo.generation.pipeline import GenerationPipeline
-
+    """Enqueues a durable background job to surgically re-draft a single scene."""
     project = get_object_or_404(Project, id=project_id, owner=request.user)
     chapter = get_object_or_404(Chapter, id=chapter_id, project=project)
 
@@ -1279,24 +1277,62 @@ def chapter_scene_reroll(request, project_id, chapter_id, scene_order):
         messages.error(request, "Chapter is locked. Canonical chapters cannot be modified.")
         return redirect("taletomo:chapter_edit", project_id=project.id, chapter_id=chapter.id)
 
+    chapter_plan = getattr(chapter, "plan", None)
+    if not chapter_plan or not chapter_plan.scenes.filter(scene_order=scene_order).exists():
+        messages.error(request, f"Scene {scene_order} does not exist in Chapter {chapter.chapter_number}.")
+        return redirect("taletomo:chapter_edit", project_id=project.id, chapter_id=chapter.id)
+
     directive = request.POST.get("directive", "").strip()
+    next_version = (chapter.drafts.aggregate(max_v=Max("version_number"))["max_v"] or 0) + 1
+    idempotency_key = f"reroll-{chapter.id}-s{scene_order}-v{next_version}"
+    active_statuses = [
+        JobStatus.QUEUED,
+        JobStatus.PREPARING_CONTEXT,
+        JobStatus.SUBMITTED,
+        JobStatus.GENERATING,
+        JobStatus.CHECKING,
+        JobStatus.EXTRACTING,
+    ]
 
+    active_job = GenerationJob.objects.filter(
+        target_chapter_id=chapter.id,
+        status__in=active_statuses,
+    ).first()
+    if active_job:
+        messages.info(request, f"A generation job is already running for Chapter {chapter.chapter_number}.")
+        return redirect("taletomo:job_detail", job_id=active_job.id)
+
+    params = {"scene_order": scene_order, "custom_instruction": directive}
     try:
-        new_draft = GenerationPipeline.execute_scene_reroll(
-            chapter=chapter,
-            scene_order=scene_order,
-            custom_instruction=directive,
+        job = GenerationJob.objects.create(
+            project=project,
             user=request.user,
+            job_type="scene_reroll",
+            idempotency_key=idempotency_key,
+            target_chapter_id=chapter.id,
+            parameters=params,
+            stage=f"Queued for Scene {scene_order} re-roll",
         )
-        messages.success(
-            request,
-            f"Scene {scene_order} successfully re-rolled into Draft Version {new_draft.version_number}.",
+    except IntegrityError:
+        active_job = GenerationJob.objects.filter(
+            idempotency_key=idempotency_key, status__in=active_statuses
+        ).first()
+        if active_job:
+            messages.info(request, f"Scene re-roll job is already running for Chapter {chapter.chapter_number}.")
+            return redirect("taletomo:job_detail", job_id=active_job.id)
+        job = GenerationJob.objects.create(
+            project=project,
+            user=request.user,
+            job_type="scene_reroll",
+            idempotency_key=f"{idempotency_key}-{uuid.uuid4().hex[:8]}",
+            target_chapter_id=chapter.id,
+            parameters=params,
+            stage=f"Queued for Scene {scene_order} re-roll",
         )
-    except Exception as e:
-        logger.error(f"Scene re-roll failed: {e}", exc_info=True)
-        messages.error(request, f"Scene re-roll failed: {str(e)}")
 
-    return redirect("taletomo:chapter_edit", project_id=project.id, chapter_id=chapter.id)
+    transaction.on_commit(lambda: generate_chapter_task.delay(str(job.id)))
+    messages.info(request, f"Scene {scene_order} re-roll job started for Chapter {chapter.chapter_number}.")
+    return redirect("taletomo:job_detail", job_id=job.id)
 
 
 @login_required

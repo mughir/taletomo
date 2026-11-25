@@ -13,6 +13,7 @@ from typing import Any, Dict, List
 from django.db import transaction
 from taletomo.canon.models import (
     CanonFact,
+    Item,
     PlotThread,
     ProposedCanonItem,
     TruthScope,
@@ -231,10 +232,12 @@ class CanonExtractionService:
                 )
             )
 
+        seen_threads = set()
         for thread in parsed["threads_updated"]:
             title = _as_str(thread.get("thread_title")) or _as_str(thread.get("title"))
             if not title:
                 continue
+            seen_threads.add(title.lower())
             operation = _THREAD_OPERATIONS.get(_as_str(thread.get("operation")).lower(), "advance")
             payload = {
                 "thread_title": title[:200],
@@ -253,6 +256,69 @@ class CanonExtractionService:
                     extracted_by_model=model_name_val,
                 )
             )
+
+        # Deterministic detection of active PlotThread titles and linked Chekhov's Gun items
+        prose_text = draft.prose_content or ""
+        if prose_text:
+            active_threads = list(
+                PlotThread.objects.filter(
+                    project=chapter.project_id,
+                    status__in=[PlotThread.Status.OPEN, PlotThread.Status.PROGRESSING],
+                )
+            )
+            for th in active_threads:
+                if th.title.lower() in seen_threads:
+                    continue
+                if len(th.title) >= 3 and re.search(rf"\b{re.escape(th.title)}\b", prose_text, re.IGNORECASE):
+                    seen_threads.add(th.title.lower())
+                    proposals.append(
+                        ProposedCanonItem(
+                            project=chapter.project,
+                            chapter=chapter,
+                            draft=draft,
+                            kind=ProposedCanonItem.Kind.THREAD_UPDATE,
+                            payload={
+                                "thread_title": th.title[:200],
+                                "operation": "advance",
+                                "breadcrumb_type": "progression",
+                                "note": f"Referenced active thread '{th.title}' in Chapter {chapter.chapter_number}.",
+                            },
+                            summary=f"{th.title}: advance (auto-detected mention)"[:300],
+                            confidence=0.85,
+                            extracted_by_model=model_name_val or "deterministic",
+                        )
+                    )
+
+            linked_items = list(
+                Item.objects.filter(
+                    project=chapter.project_id,
+                    plot_thread__isnull=False,
+                    plot_thread__status__in=[PlotThread.Status.OPEN, PlotThread.Status.PROGRESSING],
+                ).select_related("plot_thread")
+            )
+            for item in linked_items:
+                th = item.plot_thread
+                if th.title.lower() in seen_threads:
+                    continue
+                if len(item.name) >= 3 and re.search(rf"\b{re.escape(item.name)}\b", prose_text, re.IGNORECASE):
+                    seen_threads.add(th.title.lower())
+                    proposals.append(
+                        ProposedCanonItem(
+                            project=chapter.project,
+                            chapter=chapter,
+                            draft=draft,
+                            kind=ProposedCanonItem.Kind.THREAD_UPDATE,
+                            payload={
+                                "thread_title": th.title[:200],
+                                "operation": "advance",
+                                "breadcrumb_type": "clue",
+                                "note": f"Linked Chekhov's gun '{item.name}' appeared in Chapter {chapter.chapter_number}.",
+                            },
+                            summary=f"{th.title}: clue via '{item.name}'"[:300],
+                            confidence=0.9,
+                            extracted_by_model=model_name_val or "deterministic",
+                        )
+                    )
 
         # Character-state updates anchor prose to the cast records the
         # continuity checker depends on (wounds, life status, goals). Only
