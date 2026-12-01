@@ -153,7 +153,7 @@ Long-form novels stay cohesive because TaleTomo plans chapters using structured 
 
 1. On the chapter page, click **Generate Draft** (`/projects/<id>/chapters/<id>/generate/`).
 2. TaleTomo's `SceneDraftingPipeline` handles execution:
-   - **Hybrid Dense + Sparse Context Assembly:** Retrieves relevant lore, character voice cards, active wounds, and recent events using Reciprocal Rank Fusion (RRF) while strictly enforcing anti-leakage invariants.
+   - **Hybrid Retrieval & 1-Hop Canon Graph:** Retrieves relevant lore, character voice cards, active wounds, recent events, and 1-hop connected rivals, held relics, faction ties, and foreshadowing clues using Reciprocal Rank Fusion (RRF) + `CanonGraph` while strictly enforcing anti-leakage invariants.
    - **Composite Multi-Scene Drafting:** Drafts each scene sequentially, passing the narrative tail forward so scene transitions flow naturally.
 3. **Monitor Asynchronous Jobs (`/jobs/`):**
    - Track progress bars, token consumption, and lease status in real time.

@@ -6,15 +6,18 @@ from typing import Any, Dict, List, Optional, Tuple
 from taletomo.canon.models import (
     CanonFact,
     Character,
+    CharacterRelationship,
     Faction,
     Item,
     Location,
     PlotThread,
+    PlotThreadBreadcrumb,
     TruthScope,
     WorldRule,
     compute_cosine_similarity,
 )
 from taletomo.context.budget import BudgetCalculator, TokenBudget
+from taletomo.context.graph import CanonGraph, NodeKey
 from taletomo.context.models import ContextManifest
 from taletomo.generation.models import DraftArtifact
 from taletomo.planning.models import Chapter, ChapterPlan, ScenePlan, SeriesBible
@@ -28,10 +31,12 @@ PREVIOUS_PROSE_TAIL_WORDS = 250
 # inclusion limit. Caps only bound the scoring work per assembly.
 CANDIDATE_CAPS = {
     "characters": 60,
+    "relationships": 60,
     "locations": 30,
     "factions": 30,
     "rules": 30,
     "threads": 30,
+    "breadcrumbs": 60,
     "facts": 80,
     "items": 30,
 }
@@ -127,7 +132,8 @@ def rank_candidate_entities(
                 if sim > 0.0:
                     dense_scores[c] = sim
 
-    sparse_ranked = sorted(candidates, key=lambda c: (-sparse_scores.get(c, 0), str(name_of(c)).lower()))
+    sparse_positive = [c for c in candidates if sparse_scores.get(c, 0) > 0]
+    sparse_ranked = sorted(sparse_positive, key=lambda c: (-sparse_scores[c], str(name_of(c)).lower()))
     sparse_ranks = {c: r for r, c in enumerate(sparse_ranked, 1)}
 
     dense_ranks = {}
@@ -138,8 +144,9 @@ def rank_candidate_entities(
     def sort_key(c):
         s_score = sparse_scores.get(c, 0)
         if dense_scores:
-            r_s = sparse_ranks.get(c, len(candidates) + 1)
-            rrf = 1.0 / (60.0 + r_s)
+            rrf = 0.0
+            if c in sparse_ranks:
+                rrf += 1.0 / (60.0 + sparse_ranks[c])
             if c in dense_ranks:
                 rrf += 1.0 / (60.0 + dense_ranks[c])
             return (-rrf, str(name_of(c)).lower())
@@ -315,11 +322,62 @@ class ContextAssembler:
                 get_embedding=get_embedding,
             )
 
-        # 4. Canonical Story State & Entities (relevance-ranked, budget-gated)
-        state_parts = []
+        # 4. Fetch canonical entity candidates in bounded O(1) queries
+        raw_characters = list(Character.objects.filter(project=project)[: CANDIDATE_CAPS["characters"]])
+        raw_relationships = list(
+            CharacterRelationship.objects.filter(project=project)
+            .select_related("source_character", "target_character")[: CANDIDATE_CAPS["relationships"]]
+        )
+        raw_locations = list(Location.objects.filter(project=project)[: CANDIDATE_CAPS["locations"]])
+        raw_factions = list(Faction.objects.filter(project=project)[: CANDIDATE_CAPS["factions"]])
+        raw_rules = list(WorldRule.objects.filter(project=project)[: CANDIDATE_CAPS["rules"]])
+        raw_threads = list(
+            PlotThread.objects.filter(
+                project=project,
+                setup_chapter__lte=chapter.chapter_number,
+                status__in=[PlotThread.Status.OPEN, PlotThread.Status.PROGRESSING],
+            )[: CANDIDATE_CAPS["threads"]]
+        )
+        raw_breadcrumbs = list(
+            PlotThreadBreadcrumb.objects.filter(
+                project=project,
+                chapter_number__lt=chapter.chapter_number,
+            ).order_by("-chapter_number", "-created_at")[: CANDIDATE_CAPS["breadcrumbs"]]
+        )
+        latest_breadcrumb_by_thread: Dict[Any, PlotThreadBreadcrumb] = {}
+        for bc in raw_breadcrumbs:
+            if bc.plot_thread_id not in latest_breadcrumb_by_thread:
+                latest_breadcrumb_by_thread[bc.plot_thread_id] = bc
 
+        raw_items = list(
+            Item.objects.filter(project=project)
+            .select_related("current_holder", "current_location", "plot_thread")[: CANDIDATE_CAPS["items"]]
+        )
+
+        # Collect non-leaking CanonFacts before graph construction so entity-to-fact
+        # edges can participate in 1-hop relevance expansion.
+        fact_candidates: List[Tuple[CanonFact, int]] = []
+        for fact in CanonFact.objects.filter(
+            project=project,
+            canonical_status=CanonFact.Status.CONFIRMED,
+        )[: CANDIDATE_CAPS["facts"]]:
+            provenance_chapter = -1
+            match = re.search(r"Chapter\s+(\d+)", fact.provenance, re.IGNORECASE)
+            if match:
+                provenance_chapter = int(match.group(1))
+                if provenance_chapter >= chapter.chapter_number and fact.truth_scope not in (
+                    TruthScope.PLAN_ONLY,
+                    TruthScope.AUTHOR_NOTE,
+                ):
+                    continue  # Anti-leakage: exclude future fact!
+
+            fact_candidates.append((fact, provenance_chapter))
+
+        prov_map = {f.id: prov for f, prov in fact_candidates}
+
+        # Direct hybrid sparse + dense ranking per category
         characters = rank(
-            list(Character.objects.filter(project=project)[: CANDIDATE_CAPS["characters"]]),
+            raw_characters,
             lambda c: [
                 c.name,
                 *c.aliases,
@@ -334,6 +392,92 @@ class ContextAssembler:
             lambda c: c.name,
             get_embedding=lambda c: getattr(c, "embedding", None),
         )
+        locations = rank(
+            raw_locations,
+            lambda loc: [loc.name, loc.description, loc.travel_rules, loc.current_state],
+            lambda loc: loc.name,
+            get_embedding=lambda loc: getattr(loc, "embedding", None),
+        )
+        factions = rank(
+            raw_factions,
+            lambda fac: [fac.name, fac.goals, fac.resources],
+            lambda fac: fac.name,
+        )
+        rules = rank(
+            raw_rules,
+            lambda rule: [rule.title, rule.rule_statement, rule.forbidden_violations, rule.category],
+            lambda rule: rule.title,
+        )
+        threads = rank(
+            raw_threads,
+            lambda thread: [thread.title, thread.notes, thread.category],
+            lambda thread: thread.title,
+        )
+        items = rank(
+            raw_items,
+            lambda it: [it.name, it.description],
+            lambda it: it.name,
+        )
+        ranked_facts = rank(
+            [f for f, _ in fact_candidates],
+            lambda f: [f.subject, f.predicate, f.value],
+            lambda f: f.subject,
+            get_embedding=lambda f: getattr(f, "embedding", None),
+        )
+
+        # 4b. 1-Hop Graph Expansion: propagate relevance from direct matches across
+        # relationships, held/located items, thread links, factions, and canon facts.
+        seed_scores: Dict[NodeKey, int] = {}
+        for entity_type, ranked_group in (
+            ("character", characters),
+            ("location", locations),
+            ("faction", factions),
+            ("thread", threads),
+            ("item", items),
+            ("fact", ranked_facts),
+        ):
+            for obj, score in ranked_group:
+                if score > 0:
+                    seed_scores[(entity_type, str(obj.id))] = score
+
+        canon_graph = CanonGraph.from_entities(
+            characters=raw_characters,
+            relationships=raw_relationships,
+            locations=raw_locations,
+            factions=raw_factions,
+            threads=raw_threads,
+            items=raw_items,
+            facts=[f for f, _ in fact_candidates],
+            chapter_number=chapter.chapter_number,
+        )
+        graph_boosts, _graph_reasons = canon_graph.expand_scores(seed_scores)
+
+        def _apply_graph_boost(
+            ranked_list: List[Tuple[Any, int]], entity_type: str
+        ) -> List[Tuple[Any, int]]:
+            if not graph_boosts:
+                return ranked_list
+            boosted = [
+                (idx, obj, max(score, graph_boosts.get((entity_type, str(obj.id)), 0)))
+                for idx, (obj, score) in enumerate(ranked_list)
+            ]
+            # Preserve the original RRF order on ties.
+            boosted.sort(key=lambda item: (-item[2], item[0]))
+            return [(obj, score) for _, obj, score in boosted]
+
+        characters = _apply_graph_boost(characters, "character")
+        locations = _apply_graph_boost(locations, "location")
+        factions = _apply_graph_boost(factions, "faction")
+        threads = _apply_graph_boost(threads, "thread")
+        items = _apply_graph_boost(items, "item")
+        ranked_facts = _apply_graph_boost(ranked_facts, "fact")
+
+        # Recent facts first among equals: they are most likely to still bind the current scene.
+        ranked_facts.sort(key=lambda item: (-item[1], -prov_map.get(item[0].id, -1)))
+
+        # 4c. Assemble Canonical Story State & Entities (budget-gated)
+        state_parts = []
+
         included_chars = []
         for char, score in characters:
             char_desc = f"Character: {char.name} ({char.role}). Status: {'Alive' if char.is_alive else 'Dead'}."
@@ -352,14 +496,31 @@ class ContextAssembler:
                 included_chars.append(char.id)
 
         if included_chars:
-            from taletomo.canon.models import CharacterRelationship
-
-            relationships = CharacterRelationship.objects.filter(
-                project=project,
-                source_character_id__in=included_chars,
-                target_character_id__in=included_chars,
-            ).select_related("source_character", "target_character")[:10]
-            for rel in relationships:
+            included_set = set(included_chars)
+            status_priority = {
+                CharacterRelationship.DynamicStatus.HOSTILE: 0,
+                CharacterRelationship.DynamicStatus.TENSE: 1,
+                CharacterRelationship.DynamicStatus.COMPLEX: 2,
+                CharacterRelationship.DynamicStatus.FRIENDLY: 3,
+                CharacterRelationship.DynamicStatus.NEUTRAL: 4,
+            }
+            relevant_rels = [
+                rel
+                for rel in raw_relationships
+                if rel.source_character_id in included_set or rel.target_character_id in included_set
+            ]
+            relevant_rels.sort(
+                key=lambda rel: (
+                    0
+                    if (
+                        rel.source_character_id in included_set
+                        and rel.target_character_id in included_set
+                    )
+                    else 1,
+                    status_priority.get(rel.dynamic_status, 5),
+                )
+            )
+            for rel in relevant_rels[:10]:
                 rel_desc = (
                     f"Relationship: {rel.source_character.name} is {rel.relationship_type} "
                     f"of {rel.target_character.name} ({rel.get_dynamic_status_display()})"
@@ -369,12 +530,6 @@ class ContextAssembler:
                 if record_entry(str(rel.id), "state", rel_desc, priority=2, score=1):
                     state_parts.append(rel_desc)
 
-        locations = rank(
-            list(Location.objects.filter(project=project)[: CANDIDATE_CAPS["locations"]]),
-            lambda loc: [loc.name, loc.description, loc.travel_rules, loc.current_state],
-            lambda loc: loc.name,
-            get_embedding=lambda loc: getattr(loc, "embedding", None),
-        )
         for loc, score in locations:
             loc_desc = f"Location: {loc.name}. Description: {loc.description}."
             if loc.travel_rules:
@@ -382,11 +537,6 @@ class ContextAssembler:
             if record_entry(str(loc.id), "state", loc_desc, priority=2, score=score):
                 state_parts.append(loc_desc)
 
-        factions = rank(
-            list(Faction.objects.filter(project=project)[: CANDIDATE_CAPS["factions"]]),
-            lambda fac: [fac.name, fac.goals, fac.resources],
-            lambda fac: fac.name,
-        )
         for fac, score in factions:
             fac_desc = f"Faction: {fac.name}. Goals: {fac.goals}."
             if fac.resources:
@@ -394,11 +544,6 @@ class ContextAssembler:
             if record_entry(str(fac.id), "state", fac_desc, priority=2, score=score):
                 state_parts.append(fac_desc)
 
-        rules = rank(
-            list(WorldRule.objects.filter(project=project)[: CANDIDATE_CAPS["rules"]]),
-            lambda rule: [rule.title, rule.rule_statement, rule.forbidden_violations, rule.category],
-            lambda rule: rule.title,
-        )
         for rule, score in rules:
             r_desc = f"Rule [{rule.category}]: {rule.title} - {rule.rule_statement}"
             if rule.forbidden_violations:
@@ -406,71 +551,40 @@ class ContextAssembler:
             if record_entry(str(rule.id), "state", r_desc, priority=1, score=score):
                 state_parts.append(r_desc)
 
-        threads = rank(
-            list(
-                PlotThread.objects.filter(
-                    project=project,
-                    setup_chapter__lte=chapter.chapter_number,
-                    status__in=[PlotThread.Status.OPEN, PlotThread.Status.PROGRESSING],
-                )[: CANDIDATE_CAPS["threads"]]
-            ),
-            lambda thread: [thread.title, thread.notes, thread.category],
-            lambda thread: thread.title,
-        )
         for thread, score in threads:
             t_desc = f"Active Thread: {thread.title} ({thread.category}) - Setup Ch {thread.setup_chapter}"
+            bc = latest_breadcrumb_by_thread.get(thread.id)
+            if bc:
+                t_desc += f" | Latest Clue (Ch {bc.chapter_number}, {bc.breadcrumb_type}): {bc.description}"
             if record_entry(str(thread.id), "state", t_desc, priority=2, score=score):
                 state_parts.append(t_desc)
 
-        items = rank(
-            list(
-                Item.objects.filter(project=project).select_related("current_holder", "current_location")[
-                    : CANDIDATE_CAPS["items"]
-                ]
-            ),
-            lambda it: [it.name, it.description],
-            lambda it: it.name,
-        )
         for it, score in items:
             h_str = f"Held by: {it.current_holder.name}" if it.current_holder else "Unheld"
-            l_str = f"At: {it.current_location.name}" if it.current_location else ""
-            stat_str = f"Destroyed in Ch {it.destroyed_at_chapter}" if it.is_destroyed else "Intact"
-            it_desc = f"Item: {it.name}. Status: {stat_str}. {h_str}. {l_str}. Description: {it.description}".strip()
+            l_str = f" At: {it.current_location.name}." if it.current_location else ""
+            is_destroyed_now = bool(it.is_destroyed)
+            if (
+                is_destroyed_now
+                and it.destroyed_at_chapter is not None
+                and it.destroyed_at_chapter > chapter.chapter_number
+            ):
+                is_destroyed_now = False
+            stat_str = f"Destroyed in Ch {it.destroyed_at_chapter}" if is_destroyed_now else "Intact"
+            thread_str = (
+                f" Linked Thread: {it.plot_thread.title}."
+                if it.plot_thread and it.plot_thread.setup_chapter <= chapter.chapter_number
+                else ""
+            )
+            it_desc = (
+                f"Item: {it.name}. Status: {stat_str}. {h_str}.{l_str}{thread_str} "
+                f"Description: {it.description}"
+            ).strip()
             if record_entry(str(it.id), "state", it_desc, priority=2, score=score):
                 state_parts.append(it_desc)
 
         state_text = "\n".join(state_parts)
 
-        # 5. Retrieved Older Evidence (ranked, recency-tiebroken, Anti-Leakage filtered)
-        fact_candidates: List[Tuple[CanonFact, int]] = []
-        for fact in CanonFact.objects.filter(
-            project=project,
-            canonical_status=CanonFact.Status.CONFIRMED,
-        )[: CANDIDATE_CAPS["facts"]]:
-            # Check provenance against chapter number to prevent future leakage
-            provenance_chapter = -1
-            match = re.search(r"Chapter\s+(\d+)", fact.provenance, re.IGNORECASE)
-            if match:
-                provenance_chapter = int(match.group(1))
-                if provenance_chapter >= chapter.chapter_number and fact.truth_scope not in (
-                    TruthScope.PLAN_ONLY,
-                    TruthScope.AUTHOR_NOTE,
-                ):
-                    continue  # Anti-leakage: exclude future fact!
-
-            fact_candidates.append((fact, provenance_chapter))
-
-        prov_map = {f.id: prov for f, prov in fact_candidates}
-        ranked_facts = rank(
-            [f for f, _ in fact_candidates],
-            lambda f: [f.subject, f.predicate, f.value],
-            lambda f: f.subject,
-            get_embedding=lambda f: getattr(f, "embedding", None),
-        )
-
-        # Recent facts first among equals: they are most likely to still bind the current scene.
-        ranked_facts.sort(key=lambda item: (-item[1], -prov_map.get(item[0].id, -1)))
-
+        # 5. Retrieved Older Evidence (ranked, graph-boosted, recency-tiebroken, Anti-Leakage filtered)
         retrieval_parts = []
         for fact, score in ranked_facts:
             fact_line = f"Canon Fact: {fact.subject} {fact.predicate} '{fact.value}' ({fact.truth_scope})"

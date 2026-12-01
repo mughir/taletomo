@@ -1,6 +1,6 @@
 # TaleTomo — System Architecture & Conformance Reference
 
-> **Scope:** `D:\projects\novel-maker`, branch `main`, verified as of November 25, 2026 (WIB). Incorporates the 10 Django modular apps (`core`, `taxonomy`, `providers`, `planning`, `canon`, `context`, `generation`, `consistency`, `exporting`, `web`), Interactive Prose Co-Pilot, Dialogue Voice Guard, Foreshadowing Matrix, Modular Scene Re-Roll, and Distraction-Free Reader Mode with Auto-Pilot. This document serves as the authoritative technical reference for TaleTomo's components, data flows, and invariants. The [PRD](PRD.md) specifies target design goals. The [README](../README.md) provides quickstart instructions.
+> **Scope:** `D:\projects\novel-maker`, branch `main`, verified as of December 1, 2026 (WIB). Incorporates the 10 Django modular apps (`core`, `taxonomy`, `providers`, `planning`, `canon`, `context`, `generation`, `consistency`, `exporting`, `web`), 1-Hop Canon Graph Retrieval (`CanonGraph`), Interactive Prose Co-Pilot, Dialogue Voice Guard, Foreshadowing Matrix, Modular Scene Re-Roll, and Distraction-Free Reader Mode with Auto-Pilot. This document serves as the authoritative technical reference for TaleTomo's components, data flows, and invariants. The [PRD](PRD.md) specifies target design goals. The [README](../README.md) provides quickstart instructions.
 
 ---
 
@@ -24,7 +24,7 @@ flowchart TD
         Views["Web Controllers & API Endpoints"]
         Auth["Django Session & Ownership Auth"]
         Router["Multi-Model Task Router (ProviderGateway)"]
-        Assembler["ContextAssembler (Hybrid RRF & Budget Gating)"]
+        Assembler["ContextAssembler (Hybrid RRF + 1-Hop CanonGraph & Budget Gating)"]
         CopilotSvc["ProseCoPilotService (Editorial Actions & Word Diffs)"]
         AutoPilot["AutoPilotService (Hands-Off Reader Progression)"]
         ExportSvc["ExportService (EPUB, DOCX, WebNovel, JSON)"]
@@ -93,7 +93,7 @@ sequenceDiagram
     Web->>DB: Create GenerationJob & Acquire Row Lease (90s)
     Web->>Celery: Dispatch generate_chapter_task
     Celery->>Assembler: Assemble Typed Context (Contract + Bible + Style + Canon)
-    Note over Assembler: Hybrid Dense + Sparse RRF Ranking<br/>Token Budget Allocation & Anti-Leakage Filtering
+    Note over Assembler: Hybrid Dense + Sparse RRF Ranking & 1-Hop CanonGraph Expansion<br/>Token Budget Allocation & Anti-Leakage Filtering
     Assembler->>DB: Persist ContextManifest (SHA-256 Checksum)
     Celery->>Provider: Stream Scene Prompts with Word Targets
     Provider-->>Celery: Generated Prose Content
@@ -121,7 +121,7 @@ The cast subsystem ([`taletomo/canon/models.py`](file:///D:/projects/novel-maker
 * **Distinct Dialogue & Speech Voice:** `dialogue_style` defines cadence, dialect, vocabulary level, and spoken idioms. Automatically injected into [`ContextAssembler`](file:///D:/projects/novel-maker/taletomo/context/retrieval.py) and [`ProseCoPilotService`](file:///D:/projects/novel-maker/taletomo/generation/copilot.py) under `CHARACTER VOICE GUIDELINES`.
 * **Dialogue Voice Guard & Stylometry ([`taletomo/consistency/voice.py`](file:///D:/projects/novel-maker/taletomo/consistency/voice.py)):** [`DialogueExtractor`](file:///D:/projects/novel-maker/taletomo/consistency/voice.py#L85) attributes quoted dialogue turns to scene characters, and [`DialogueVoiceAuditor`](file:///D:/projects/novel-maker/taletomo/consistency/voice.py#L186) audits formality clashes, modern anachronisms in fantasy/historical genres, third-person self-reference violations, and terse/laconic cadence limits, emitting `FindingCategory.VOICE` findings during continuity checks.
 * **Vitality & Physical Wounds:** Tracks alive vs. deceased status (`is_alive`) and physical impairments (`wounds_status`). The continuity engine flags drafted actions violating active impairments.
-* **Interpersonal Relationship Matrix (`CharacterRelationship`):** Pairwise interpersonal connections with dynamic social tension states (`friendly`, `hostile`, `tense`, `neutral`, `complex`). When two characters share a scene, their relationship history is injected into the context window.
+* **Interpersonal Relationship Matrix (`CharacterRelationship`):** Pairwise interpersonal connections with dynamic social tension states (`friendly`, `hostile`, `tense`, `neutral`, `complex`). Connected characters receive 1-hop graph boosts in `ContextAssembler` even when only one endpoint appears in the chapter contract, and relationships touching any included character are injected (prioritizing pairs where both endpoints are present and higher-tension dynamics).
 * **Cast Presence & POV Tracking:** Aggregates real-time presence across chapter contracts, scene breakdowns (`ScenePlan.characters`), and perspective assignments (`Chapter.pov_character_name`).
 
 ```mermaid
@@ -153,14 +153,22 @@ flowchart LR
     CE -->|propose updates| CharacterModel
 ```
 
-### 3.2 Hybrid Retrieval & Reciprocal Rank Fusion (Dense + Sparse)
-[`ContextAssembler`](file:///D:/projects/novel-maker/taletomo/context/retrieval.py) solves the context window packing problem for long novels:
+### 3.2 Hybrid Retrieval, 1-Hop Canon Graph & Reciprocal Rank Fusion
+[`ContextAssembler`](file:///D:/projects/novel-maker/taletomo/context/retrieval.py#L170) and [`CanonGraph`](file:///D:/projects/novel-maker/taletomo/context/graph.py) solve the context window packing problem for long novels without requiring an external graph database:
 * **Sparse Lexical Scoring:** Matches chapter contract objectives, beats, and character names against candidate canon entities.
-* **Dense Semantic Scoring:** Vector embeddings with cosine similarity computed via [`compute_cosine_similarity`](file:///D:/projects/novel-maker/taletomo/canon/models.py#L14).
+* **Dense Semantic Scoring:** Vector embeddings with cosine similarity computed via [`compute_cosine_similarity`](file:///D:/projects/novel-maker/taletomo/canon/models.py#L15).
 * **Reciprocal Rank Fusion (RRF):** Combines sparse and dense ranks using $RRF(c) = \frac{1}{60 + r_{\text{sparse}}} + \frac{1}{60 + r_{\text{dense}}}$.
+* **1-Hop Canon Graph Expansion (`CanonGraph`):** Built in memory per assembly in bounded $O(1)$ queries from typed canon models:
+  - `CharacterRelationship` edges weighted by `dynamic_status` (`hostile` `1.0`, `tense` `0.9`, `complex` `0.85`, `friendly` `0.7`, `neutral` `0.5`).
+  - `Item` edges to `current_holder` (`0.9`), `current_location` (`0.7`), and `plot_thread` (`0.9`, Chekhov's Gun links).
+  - `Faction` edges to `members` (`0.75`) and `alliances` (`0.6`).
+  - `CanonFact.subject` edges (`0.8`) matched against entity names and character aliases.
+  - `expand_scores(...)` propagates decayed 1-hop boosts (`hop_decay=0.6`, strictly capped below direct seed scores ≥ 2) so connected rivals, held relics, faction ties, and alias facts survive tight budgets while isolated zero-score entities remain `0`.
+  - Also provides `shortest_path(...)` (BFS) and `connected_components()` for narrative topology inspection.
+* **Pre-Chapter Breadcrumb & Thread Enrichment:** Active `PlotThread` entries include their latest pre-chapter `PlotThreadBreadcrumb` (`chapter_number < current`), and `Item` entries surface `Linked Thread` provenance.
 * **Recency Tiebreaking:** Confirmed facts with equal relevance are broken by chronological chapter provenance.
-* **Deterministic Anti-Leakage:** Facts established in chapter $N \ge \text{current}$ are strictly excluded unless explicitly tagged `TruthScope.PLAN_ONLY` or `TruthScope.AUTHOR_NOTE`.
-* **Category Budgeting:** Managed by [`ContextBudgetTracker`](file:///D:/projects/novel-maker/taletomo/context/retrieval.py#L64), strictly enforcing mandatory constraints without truncation.
+* **Deterministic Anti-Leakage:** Facts with `provenance` in chapter $N \ge \text{current}$ are excluded unless tagged `TruthScope.PLAN_ONLY` or `TruthScope.AUTHOR_NOTE`; `PlotThreadBreadcrumb` milestones require `chapter_number < current`; and `Item` destruction (`destroyed_at_chapter > current`) is hidden as `Intact`.
+* **Category Budgeting:** Managed by [`ContextBudgetTracker`](file:///D:/projects/novel-maker/taletomo/context/retrieval.py#L69), strictly enforcing mandatory constraints without truncation.
 
 ### 3.3 Multi-Scene Drafting Pipeline & Modular Scene Re-Roll (`GenerationPipeline`)
 Chapters are drafted either as monolithic units or scene-wise via [`GenerationPipeline`](file:///D:/projects/novel-maker/taletomo/generation/pipeline.py#L30):
@@ -236,11 +244,11 @@ The narrative thread subsystem ([`taletomo/canon/models.py`](file:///D:/projects
 
 ## 4. Verification Evidence & Quality Gates
 
-Automated test execution conducted on November 25, 2026 using Python 3.12:
+Automated test execution conducted on December 1, 2026 using Python 3.12:
 
 ```bash
 .venv/Scripts/python.exe -m pytest -q
-# Output: 199 passed, 1 skipped
+# Output: 205 passed, 1 skipped
 ```
 
 * **Test Suite Modules:**
@@ -250,6 +258,7 @@ Automated test execution conducted on November 25, 2026 using Python 3.12:
   - `test_reader_mode_autopilot.py`: `AutoPilotService` contract preparation, background generation, and auto-commit progression.
   - `test_scene_studio_and_infill.py` & `test_e2e_improvements_integration.py`: Modular scene re-roll with sandwich context, `voice_align`/`infill_bridge` co-pilot actions, and end-to-end integration.
   - `test_refactoring_deduplication.py`: Unified character resolution, cosine similarity edge cases, and `ContextBudgetTracker` invariants.
+  - `test_graph_retrieval.py`: `CanonGraph` topology (`shortest_path`, `connected_components`), 1-hop relationship/item/faction/alias boosts, `PlotThreadBreadcrumb` enrichment, and anti-leakage invariants.
   - `test_hybrid_retrieval.py` & `test_retrieval_ranking.py`: Sparse + dense RRF, anti-leakage invariant, and adapter query embeddings.
   - `test_prose_copilot.py` & `test_copilot_api.py`: Editorial actions, word diff calculation, and character voice constraints.
   - `test_story_branching.py`: Timeline isolation, state cloning, and relationship preservation.
