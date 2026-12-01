@@ -2,7 +2,7 @@
 
 **Grow a premise into an epic world.** TaleTomo is a server-rendered Django application for planning, drafting, and continuity governance across long-form serialized fiction.
 
-> **Status (November 25, 2026, WIB):** Full modular-monolith architecture with 10 Django apps, Interactive Prose Co-Pilot, Dialogue Voice Guard, Foreshadowing Matrix, Modular Scene Re-Roll, and Distraction-Free Reader Mode with Auto-Pilot. The comprehensive test suite passes **199 tests (1 skipped)**. See [System Architecture & Conformance Reference](docs/ARCHITECTURE.md).
+> **Status (December 1, 2026, WIB):** Full modular-monolith architecture with 10 Django apps, 1-Hop Canon Graph Retrieval (`CanonGraph`), Interactive Prose Co-Pilot, Dialogue Voice Guard, Foreshadowing Matrix, Modular Scene Re-Roll, and Distraction-Free Reader Mode with Auto-Pilot. The comprehensive test suite passes **205 tests (1 skipped)**. See [System Architecture & Conformance Reference](docs/ARCHITECTURE.md).
 
 ---
 
@@ -18,7 +18,7 @@ flowchart TD
     end
 
     subgraph Core["Core Application Engines"]
-        Context["ContextAssembler (Hybrid Dense + Sparse RRF)"]
+        Context["ContextAssembler (Hybrid RRF + 1-Hop CanonGraph)"]
         Pipeline["GenerationPipeline (Multi-Scene Drafting & Scene Re-Roll)"]
         CoPilotSvc["ProseCoPilotService (Editorial Rewrites & Word Diffs)"]
         AutoPilot["AutoPilotService (Hands-Off Reader Progression)"]
@@ -48,9 +48,9 @@ flowchart TD
   - Rich profiles with visual `appearance`, distinctive `dialogue_style` (voice profile), active `wounds_status`, vitality (`is_alive`), `goals`, `internal_need`, `traits`, and subjective `beliefs`.
   - Pairwise `CharacterRelationship` model tracking social tension (`friendly`, `hostile`, `tense`, `neutral`, `complex`).
   - Real-time Scene & POV Presence Tracker analyzing character appearances across all chapters and scene breakdowns.
-- **Hybrid Dense + Sparse Vector Retrieval (RRF):**
-  - Combines sparse keyword scoring with vector cosine embeddings via Reciprocal Rank Fusion (RRF).
-  - Chronological recency tiebreaking and strict deterministic anti-leakage invariants (preventing future knowledge from leaking into early scenes).
+- **Hybrid Dense + Sparse Vector Retrieval (RRF) & 1-Hop Canon Graph (`CanonGraph`):**
+  - Combines sparse keyword scoring with vector cosine embeddings via Reciprocal Rank Fusion (RRF), then propagates 1-hop relevance across `CharacterRelationship`, `Item` (`current_holder`, `current_location`, `plot_thread`), `Faction` (`members`, `alliances`), and alias-matched `CanonFact` edges.
+  - Enriches active `PlotThread` entries with the latest pre-chapter `PlotThreadBreadcrumb` milestone and preserves chronological recency tiebreaking and strict deterministic anti-leakage invariants (preventing future facts, breadcrumbs, or item destruction from leaking into early scenes).
 - **Composite Multi-Scene Drafting & Modular Scene Re-Roll:**
   - Slices chapter contracts into granular scene prompts with per-scene token allocations and rolling context propagation.
   - Supports surgical single-scene re-rolls (`execute_scene_reroll`) with bidirectional sandwich context (~250 words before/after).
@@ -108,7 +108,7 @@ For background asynchronous drafting, start Redis and a Celery worker:
 ## Verification & Checks
 
 ```bash
-# Run complete test suite (199 passed, 1 skipped)
+# Run complete test suite (205 passed, 1 skipped)
 .venv/Scripts/python.exe -m pytest -q
 
 # System integrity and migration check
@@ -116,7 +116,7 @@ For background asynchronous drafting, start Redis and a Celery worker:
 .venv/Scripts/python.exe manage.py makemigrations --check --dry-run
 ```
 
-- **`pytest`:** **199 passed, 1 skipped**.
+- **`pytest`:** **205 passed, 1 skipped**.
 - **`manage.py check`:** **0 issues identified**.
 - **`makemigrations --check --dry-run`:** **No pending changes**.
 
