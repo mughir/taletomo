@@ -1204,6 +1204,10 @@ select.form-control { cursor: pointer; }
 }
 .thought-item.role-architect { border-left-color: #6b5b95; }
 .thought-item.role-architect .thought-role { background: rgba(107, 91, 149, 0.14); color: #4c3d73; }
+.thought-item.role-manager { border-left-color: #26241c; background: rgba(38, 36, 28, 0.03); }
+.thought-item.role-manager .thought-role { background: #26241c; color: #fdfcf6; }
+.thought-item.role-researcher { border-left-color: #2f6f8f; }
+.thought-item.role-researcher .thought-role { background: rgba(47, 111, 143, 0.14); color: #204f67; }
 @media (max-width: 760px) {
   .subnav { border-radius: 16px; width: 100%; }
   .subnav-menu { right: auto; left: 0; }

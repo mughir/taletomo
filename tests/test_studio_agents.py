@@ -404,3 +404,60 @@ def test_world_steward_evolves_relationships_and_wounds():
     rel = CharacterRelationship.objects.get(project=project)
     assert rel.dynamic_status == "hostile"
     assert Character.objects.get(project=project, name="Alice").wounds_status == "Sprained right ankle"
+
+
+def test_manager_sanitize_steps_enforces_ordering_and_invariants():
+    from taletomo.generation.studio_agents import ManagerAgent
+
+    steps = ManagerAgent.sanitize_steps(
+        ["editor", "invalid_agent", "writer", "architect", "researcher", "writer"],
+        needs_writer=True,
+        needs_architect=True,
+    )
+    assert "invalid_agent" not in steps
+    assert steps.count("writer") == 1
+    assert steps[0] == "researcher"
+    assert steps.index("architect") < steps.index("writer")
+
+    # Even if LLM drops writer/architect on an undrafted chapter, Manager guarantees them
+    enforced = ManagerAgent.sanitize_steps(["reader"], needs_writer=True, needs_architect=True)
+    assert "architect" in enforced and "writer" in enforced
+    assert enforced.index("architect") < enforced.index("writer")
+
+
+@pytest.mark.django_db
+def test_manager_and_researcher_agents_produce_validated_output():
+    from taletomo.generation.studio_agents import ManagerAgent, ResearcherAgent
+
+    user = get_user_model().objects.create_user(username="studio_test_14", password="pw")
+    project = PlanningService.create_project_with_scaffold(
+        owner=user, title="Manager Test", premise="Test", target_chapters=5
+    )
+    ch = project.chapters.order_by("chapter_number").first()
+
+    mgr_adapter = _SequenceAdapter([
+        json.dumps({
+            "rationale": "Opening chapter needs setting realism before drafting.",
+            "steps": ["researcher", "architect", "writer", "editor", "reader", "steward"],
+            "research_focus": "Harbor navigation and guild charters",
+        })
+    ])
+    decision = ManagerAgent.decide_workflow(project, ch, needs_architect=True, has_draft=False, adapter=mgr_adapter)
+    assert decision["steps"] == ["researcher", "architect", "writer", "editor", "reader", "steward"]
+    assert "realism" in decision["rationale"]
+
+    res_adapter = _SequenceAdapter([
+        json.dumps({
+            "focus": "Harbor charters",
+            "key_facts": ["Ships require seal clearance before dusk."],
+            "terminology": ["bill of lading", "harbor master"],
+            "avoid_anachronisms": ["radio dispatch"],
+        })
+    ])
+    brief = ResearcherAgent.research(project, ch, focus="Harbor charters", adapter=res_adapter)
+    assert brief["key_facts"] == ["Ships require seal clearance before dusk."]
+
+    plan, _ = ChapterPlan.objects.get_or_create(chapter=ch, defaults={"target_words": 800})
+    ResearcherAgent.inject_into_plan(ch, brief)
+    plan.refresh_from_db()
+    assert any(str(r).startswith("Research Brief:") for r in plan.continuity_requirements)

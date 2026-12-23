@@ -200,6 +200,22 @@ class _WorldStewardSchema(BaseModel):
     new_locations: List[Dict[str, Any]] = Field(default_factory=list)
 
 
+ALLOWED_AGENT_ROLES = ("researcher", "architect", "writer", "editor", "reader", "steward")
+
+
+class _ManagerPlanSchema(BaseModel):
+    rationale: str = ""
+    steps: List[str] = Field(default_factory=list)
+    research_focus: str = ""
+
+
+class _ResearchBriefSchema(BaseModel):
+    focus: str = ""
+    key_facts: List[str] = Field(default_factory=list)
+    terminology: List[str] = Field(default_factory=list)
+    avoid_anachronisms: List[str] = Field(default_factory=list)
+
+
 def _generate_validated_json(
     adapter: BaseProviderAdapter,
     prompt: str,

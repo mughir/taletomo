@@ -16,8 +16,11 @@ from taletomo.consistency.checker import ContinuityChecker
 from taletomo.consistency.models import ContinuityFinding, FindingSeverity, FindingStatus
 from taletomo.context.budget import BudgetCalculator
 from taletomo.generation.agent_helpers import (
+    ALLOWED_AGENT_ROLES,
     _ArchitectPlanSchema,
     _LedgerSchema,
+    _ManagerPlanSchema,
+    _ResearchBriefSchema,
     _ScenePlanSchema,
     _WorldStewardSchema,
     _extract_json_object,
@@ -42,6 +45,204 @@ User = get_user_model()
 # Process-local registry so we never spawn two concurrent runner threads for the same project
 _RUNNER_LOCK = threading.Lock()
 _ACTIVE_RUNNERS: Dict[str, threading.Thread] = {}
+
+
+class ManagerAgent:
+    """Showrunner / orchestrator that decides which specialist agents to run and in what order."""
+
+    @classmethod
+    def sanitize_steps(
+        cls,
+        raw_steps: List[str],
+        needs_writer: bool = True,
+        needs_architect: bool = False,
+    ) -> List[str]:
+        """Filters to allowed roles, removes duplicates, and enforces safe pipeline invariants."""
+        cleaned: List[str] = []
+        for s in raw_steps or []:
+            role = str(s).strip().lower()
+            if role in ALLOWED_AGENT_ROLES and role not in cleaned:
+                cleaned.append(role)
+
+        if not cleaned:
+            cleaned = ["researcher", "architect", "writer", "editor", "reader", "steward"]
+
+        if needs_architect and "architect" not in cleaned:
+            idx = cleaned.index("writer") if "writer" in cleaned else 0
+            cleaned.insert(idx, "architect")
+
+        if needs_writer and "writer" not in cleaned:
+            insert_at = 0
+            for pre in ("researcher", "architect"):
+                if pre in cleaned:
+                    insert_at = max(insert_at, cleaned.index(pre) + 1)
+            cleaned.insert(insert_at, "writer")
+
+        # Keep researcher before architect/writer when present
+        if "researcher" in cleaned:
+            cleaned.remove("researcher")
+            cleaned.insert(0, "researcher")
+
+        # Keep architect before writer when both present
+        if "architect" in cleaned and "writer" in cleaned:
+            if cleaned.index("architect") > cleaned.index("writer"):
+                cleaned.remove("architect")
+                cleaned.insert(cleaned.index("writer"), "architect")
+
+        return cleaned
+
+    @classmethod
+    def decide_workflow(
+        cls,
+        project: Project,
+        chapter: Chapter,
+        needs_architect: bool,
+        has_draft: bool,
+        adapter: Optional[BaseProviderAdapter] = None,
+    ) -> Dict[str, Any]:
+        if adapter is None:
+            adapter = ProviderGateway.get_adapter(user=project.owner, project=project)
+
+        model_name = None
+        if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
+            model_name = adapter.config.get_model_for_task("planning")
+
+        bible = getattr(project, "bible", None)
+        setting = (bible.world_setting[:280] if bible else "") or project.genre
+        steering = (project.auto_run_steering_note or "").strip()[:300]
+        chapter_note = (chapter.author_notes or "").strip()[:240]
+
+        prompt = (
+            "TASK: MANAGER_ORCHESTRATE_CHAPTER\n"
+            f"Novel: {project.title} | Genre: {project.genre} | Tone: {project.tone}\n"
+            f"Setting: {setting}\n"
+            f"Chapter {chapter.chapter_number} of {project.target_chapters} | Title: {chapter.title or 'Untitled'}\n"
+            f"Has existing draft: {has_draft} | Plan needs architect: {needs_architect}\n"
+            f"Story Ledger: {json.dumps(project.story_ledger or {}, ensure_ascii=False)[:400]}\n"
+            f"Author Direction: {steering or 'None'}\n"
+            f"Pinned Chapter Note: {chapter_note or 'None'}\n\n"
+            "Available specialists:\n"
+            "- researcher: domain, historical, cultural, technical, or lore realism brief before planning/writing\n"
+            "- architect: design or refresh chapter objectives, beats, and scene breakdown\n"
+            "- writer: draft the chapter prose\n"
+            "- editor: continuity, POV/tense, repetition audit & revision loop\n"
+            "- reader: score engagement, pacing, hook & generate next-chapter lesson\n"
+            "- steward: update Story Ledger, relationships, wounds & promote new entities\n\n"
+            "Decide the best ordered list of agents to dispatch for THIS chapter and give a 1-sentence rationale.\n"
+            "Return ONLY valid JSON:\n"
+            '{"rationale": "<why this order>", "steps": ["researcher", "architect", "writer", "editor", "reader", "steward"], "research_focus": "<topic for researcher if included>"}'
+        )
+
+        try:
+            validated, _ = _generate_validated_json(
+                adapter=adapter,
+                prompt=prompt,
+                system_prompt=(
+                    "You are the Managing Showrunner of an autonomous novel studio. "
+                    "Choose the leanest effective ordered sequence of specialists for this chapter. "
+                    "Respond with valid JSON only."
+                ),
+                schema_cls=_ManagerPlanSchema,
+                model=model_name,
+                max_tokens=450,
+                temperature=0.2,
+                retries=1,
+            )
+            steps = cls.sanitize_steps(
+                validated.steps,
+                needs_writer=not has_draft,
+                needs_architect=needs_architect,
+            )
+            return {
+                "steps": steps,
+                "rationale": validated.rationale.strip() or "Dispatched standard specialist sequence.",
+                "research_focus": validated.research_focus.strip(),
+            }
+        except Exception as exc:
+            logger.warning("Manager orchestration fallback for ch %s: %s", chapter.chapter_number, exc)
+            default_steps = ["writer", "editor", "reader", "steward"]
+            if needs_architect:
+                default_steps.insert(0, "architect")
+            if steering or chapter_note or chapter.chapter_number == 1:
+                default_steps.insert(0, "researcher")
+            return {
+                "steps": cls.sanitize_steps(default_steps, needs_writer=not has_draft, needs_architect=needs_architect),
+                "rationale": f"Fallback workflow used ({exc}).",
+                "research_focus": f"{project.genre} realism for {setting[:100]}",
+            }
+
+
+class ResearcherAgent:
+    """Prepares a concise, genre-appropriate grounding brief before Architect/Writer execute."""
+
+    @classmethod
+    def research(
+        cls,
+        project: Project,
+        chapter: Chapter,
+        focus: str = "",
+        steering_note: str = "",
+        adapter: Optional[BaseProviderAdapter] = None,
+    ) -> Dict[str, Any]:
+        if adapter is None:
+            adapter = ProviderGateway.get_adapter(user=project.owner, project=project)
+
+        model_name = None
+        if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
+            model_name = adapter.config.get_model_for_task("planning")
+
+        bible = getattr(project, "bible", None)
+        setting = bible.world_setting[:450] if bible else ""
+        rules = "\n".join(f"- {r}" for r in (bible.magic_tech_rules or [])[:5]) if bible else ""
+        topic = (focus or "").strip() or f"{project.genre} grounding, procedures, setting details, and period/world authenticity"
+
+        prompt = (
+            "TASK: RESEARCH_CHAPTER_BRIEF\n"
+            f"Novel: {project.title} | Genre: {project.genre} | Tone: {project.tone}\n"
+            f"Setting: {setting}\n"
+            f"World Rules:\n{rules or '- None specified.'}\n"
+            f"Chapter {chapter.chapter_number}: {chapter.title or 'Untitled'}\n"
+            f"Research Focus: {topic}\n"
+            f"Author Direction: {(steering_note or '').strip()[:300] or 'None'}\n"
+            f"Pinned Chapter Note: {(chapter.author_notes or '').strip()[:240] or 'None'}\n\n"
+            "Produce a tight grounding brief so the Architect and Writer get facts, terminology, "
+            "and sensory realism right without anachronisms or rule violations.\n"
+            "Return ONLY valid JSON:\n"
+            '{"focus": "", "key_facts": ["<3-5 crisp grounded facts/constraints>"], '
+            '"terminology": ["<3-6 authentic terms>"], "avoid_anachronisms": ["<1-3 mistakes to avoid>"]}'
+        )
+
+        validated, _ = _generate_validated_json(
+            adapter=adapter,
+            prompt=prompt,
+            system_prompt=(
+                "You are a concise literary researcher & world-consistency advisor for any genre. "
+                "Provide actionable factual/lore constraints. Respond with valid JSON only."
+            ),
+            schema_cls=_ResearchBriefSchema,
+            model=model_name,
+            max_tokens=700,
+            temperature=0.2,
+            retries=1,
+        )
+        return validated.model_dump()
+
+    @staticmethod
+    def inject_into_plan(chapter: Chapter, brief: Dict[str, Any]):
+        plan = getattr(chapter, "plan", None)
+        if not plan or not brief:
+            return
+        facts = "; ".join(str(f)[:90] for f in (brief.get("key_facts") or [])[:4])
+        terms = ", ".join(str(t)[:40] for t in (brief.get("terminology") or [])[:5])
+        avoid = "; ".join(str(a)[:70] for a in (brief.get("avoid_anachronisms") or [])[:2])
+        parts = [p for p in [facts, f"Terms: {terms}" if terms else "", f"Avoid: {avoid}" if avoid else ""] if p]
+        if not parts:
+            return
+        marker = f"Research Brief: {' | '.join(parts)[:500]}"
+        reqs = [r for r in (plan.continuity_requirements or []) if not str(r).startswith("Research Brief:")]
+        reqs.append(marker)
+        plan.continuity_requirements = reqs
+        plan.save(update_fields=["continuity_requirements", "updated_at"])
 
 
 class ArchitectPlannerAgent:
@@ -924,14 +1125,82 @@ class AutonomousNovelRunner:
         user,
         adapter: Optional[BaseProviderAdapter] = None,
     ) -> Dict[str, Any]:
-        """Executes one complete Writer -> Editor -> Reader (-> Revise) cycle on a single chapter."""
+        """Executes a Manager-orchestrated specialist workflow on a single chapter."""
         project.refresh_from_db()
         if adapter is None:
             adapter = ProviderGateway.get_adapter(user=user, project=project)
 
         AutoPilotService.ensure_chapter_contract(chapter)
-        # 0. ARCHITECT AGENT: replace generic placeholder plans with concrete escalating beats
-        if ArchitectPlannerAgent.needs_planning(chapter):
+        needs_arch = ArchitectPlannerAgent.needs_planning(chapter)
+        existing_draft = None
+        if chapter.active_draft_id:
+            existing_draft = DraftArtifact.objects.filter(id=chapter.active_draft_id, chapter=chapter).first()
+        has_draft = bool(existing_draft and existing_draft.prose_content.strip())
+
+        # 0. MANAGER AGENT: decide which specialists to dispatch and in what order
+        project.auto_run_current_chapter = chapter.chapter_number
+        project.auto_run_last_feedback = {
+            **(project.auto_run_last_feedback or {}),
+            "chapter_number": chapter.chapter_number,
+            "stage": "managing",
+            "updated_at": timezone.now().isoformat(),
+        }
+        project.save(update_fields=["auto_run_current_chapter", "auto_run_last_feedback", "updated_at"])
+
+        plan_decision = ManagerAgent.decide_workflow(
+            project=project,
+            chapter=chapter,
+            needs_architect=needs_arch,
+            has_draft=has_draft,
+            adapter=adapter,
+        )
+        steps = plan_decision["steps"]
+        cls.log_event(
+            project,
+            "manager",
+            f"Dispatched: {' → '.join(steps)}",
+            chapter_number=chapter.chapter_number,
+            detail=plan_decision["rationale"],
+        )
+
+        # 1. RESEARCHER AGENT (optional, when dispatched by Manager)
+        if "researcher" in steps and not cls._should_stop(project.id):
+            cls.log_event(
+                project,
+                "researcher",
+                f"Researching grounding brief for Chapter {chapter.chapter_number}...",
+                chapter_number=chapter.chapter_number,
+                detail=plan_decision.get("research_focus", ""),
+            )
+            try:
+                brief = ResearcherAgent.research(
+                    project=project,
+                    chapter=chapter,
+                    focus=plan_decision.get("research_focus", ""),
+                    steering_note=project.auto_run_steering_note,
+                    adapter=adapter,
+                )
+                ResearcherAgent.inject_into_plan(chapter, brief)
+                facts_preview = " | ".join(str(f)[:90] for f in (brief.get("key_facts") or [])[:3])
+                terms_preview = ", ".join(str(t) for t in (brief.get("terminology") or [])[:5])
+                cls.log_event(
+                    project,
+                    "researcher",
+                    f"Brief ready ({len(brief.get('key_facts') or [])} facts, {len(brief.get('terminology') or [])} terms).",
+                    chapter_number=chapter.chapter_number,
+                    detail=(facts_preview + (f"\nTerms: {terms_preview}" if terms_preview else "")).strip(),
+                )
+            except Exception as exc:
+                logger.warning("Researcher step failed for ch %s: %s", chapter.chapter_number, exc)
+                cls.log_event(
+                    project,
+                    "researcher",
+                    f"Research brief skipped ({exc}).",
+                    chapter_number=chapter.chapter_number,
+                )
+
+        # 2. ARCHITECT AGENT (when dispatched by Manager or plan is missing/placeholder)
+        if ("architect" in steps or needs_arch) and not cls._should_stop(project.id):
             cls.log_event(
                 project,
                 "architect",
@@ -962,58 +1231,59 @@ class AutonomousNovelRunner:
                 )
         cls._inject_steering_into_plan(chapter, project.auto_run_steering_note)
 
-        # 1. WRITER AGENT: draft chapter via GenerationPipeline
-        project.auto_run_current_chapter = chapter.chapter_number
-        project.auto_run_last_feedback = {
-            **(project.auto_run_last_feedback or {}),
-            "chapter_number": chapter.chapter_number,
-            "stage": "writing",
-            "updated_at": timezone.now().isoformat(),
-        }
-        project.save(update_fields=["auto_run_current_chapter", "auto_run_last_feedback", "updated_at"])
-        cls.log_event(
-            project,
-            "writer",
-            f"Drafting Chapter {chapter.chapter_number}: {chapter.title or 'Untitled'}...",
-            chapter_number=chapter.chapter_number,
-            detail=f"Steering: {project.auto_run_steering_note[:240]}" if project.auto_run_steering_note else "",
-        )
+        # 3. WRITER AGENT: draft chapter via GenerationPipeline
+        draft = existing_draft
+        if "writer" in steps or not has_draft:
+            project.auto_run_last_feedback = {
+                **(project.auto_run_last_feedback or {}),
+                "chapter_number": chapter.chapter_number,
+                "stage": "writing",
+                "updated_at": timezone.now().isoformat(),
+            }
+            project.save(update_fields=["auto_run_last_feedback", "updated_at"])
+            cls.log_event(
+                project,
+                "writer",
+                f"Drafting Chapter {chapter.chapter_number}: {chapter.title or 'Untitled'}...",
+                chapter_number=chapter.chapter_number,
+                detail=f"Steering: {project.auto_run_steering_note[:240]}" if project.auto_run_steering_note else "",
+            )
 
-        job = GenerationJob.objects.create(
-            project=project,
-            user=user,
-            job_type="chapter_draft",
-            idempotency_key=f"autorun-{chapter.id}-{uuid.uuid4().hex[:8]}",
-            target_chapter_id=chapter.id,
-            stage=f"Auto-Run drafting Chapter {chapter.chapter_number}",
-        )
-        draft = GenerationPipeline.execute_chapter_generation(
-            job=job,
-            worker_id=f"autorun-{str(project.id)[:8]}",
-            custom_adapter=adapter,
-        )
-        if not draft or not draft.prose_content.strip():
-            raise RuntimeError(f"Writer agent produced an empty draft for Chapter {chapter.chapter_number}.")
-        cls.log_event(
-            project,
-            "writer",
-            f"Finished draft v{draft.version_number} ({draft.word_count} words) using {draft.model_name or 'default model'}.",
-            chapter_number=chapter.chapter_number,
-        )
-        if is_generic_chapter_title(chapter.title):
-            try:
-                new_title = cls.ensure_chapter_title(chapter, draft.prose_content, adapter=adapter)
-                if not is_generic_chapter_title(new_title):
-                    cls.log_event(
-                        project,
-                        "architect",
-                        f"Titled Chapter {chapter.chapter_number}: “{new_title}”.",
-                        chapter_number=chapter.chapter_number,
-                    )
-            except Exception as exc:
-                logger.warning("Auto-titling failed for ch %s: %s", chapter.chapter_number, exc)
+            job = GenerationJob.objects.create(
+                project=project,
+                user=user,
+                job_type="chapter_draft",
+                idempotency_key=f"autorun-{chapter.id}-{uuid.uuid4().hex[:8]}",
+                target_chapter_id=chapter.id,
+                stage=f"Auto-Run drafting Chapter {chapter.chapter_number}",
+            )
+            draft = GenerationPipeline.execute_chapter_generation(
+                job=job,
+                worker_id=f"autorun-{str(project.id)[:8]}",
+                custom_adapter=adapter,
+            )
+            if not draft or not draft.prose_content.strip():
+                raise RuntimeError(f"Writer agent produced an empty draft for Chapter {chapter.chapter_number}.")
+            cls.log_event(
+                project,
+                "writer",
+                f"Finished draft v{draft.version_number} ({draft.word_count} words) using {draft.model_name or 'default model'}.",
+                chapter_number=chapter.chapter_number,
+            )
+            if is_generic_chapter_title(chapter.title):
+                try:
+                    new_title = cls.ensure_chapter_title(chapter, draft.prose_content, adapter=adapter)
+                    if not is_generic_chapter_title(new_title):
+                        cls.log_event(
+                            project,
+                            "architect",
+                            f"Titled Chapter {chapter.chapter_number}: “{new_title}”.",
+                            chapter_number=chapter.chapter_number,
+                        )
+                except Exception as exc:
+                    logger.warning("Auto-titling failed for ch %s: %s", chapter.chapter_number, exc)
 
-        # 2. EDITOR & READER LOOP (with self-improvement revisions)
+        # 4. EDITOR & READER LOOP (with self-improvement revisions)
         revisions_done = 0
         max_revs = int(project.auto_run_max_revisions or 0)
         unlimited_revs = max_revs == 0
@@ -1021,9 +1291,11 @@ class AutonomousNovelRunner:
         critique: Dict[str, Any] = {}
         blockers_count = 0
         warnings_count = 0
+        run_editor = "editor" in steps
+        run_reader = "reader" in steps
 
         attempt = 0
-        while True:
+        while (run_editor or run_reader):
             if cls._should_stop(project.id):
                 break
 
@@ -1042,43 +1314,47 @@ class AutonomousNovelRunner:
             voice_warnings = audit_voice_and_pov_drift(draft.prose_content, pov=project.pov, tense=project.tense)
             rep_note = f" | Repeated phrases: {', '.join(repeated_phrases[:4])}" if repeated_phrases else ""
             voice_note = f" | Voice/POV: {'; '.join(voice_warnings)}" if voice_warnings else ""
-            cls.log_event(
-                project,
-                "editor",
-                f"Continuity audit (pass {attempt + 1}): {blockers_count} blocker(s), {warnings_count} warning(s){f', {len(repeated_phrases)} repeated phrase(s)' if repeated_phrases else ''}{f', {len(voice_warnings)} voice flag(s)' if voice_warnings else ''}.",
-                chapter_number=chapter.chapter_number,
-                detail=(" | ".join(f.claim[:120] for f in open_findings[:3]) + rep_note + voice_note).strip(" |"),
-            )
+            if run_editor:
+                cls.log_event(
+                    project,
+                    "editor",
+                    f"Continuity audit (pass {attempt + 1}): {blockers_count} blocker(s), {warnings_count} warning(s){f', {len(repeated_phrases)} repeated phrase(s)' if repeated_phrases else ''}{f', {len(voice_warnings)} voice flag(s)' if voice_warnings else ''}.",
+                    chapter_number=chapter.chapter_number,
+                    detail=(" | ".join(f.claim[:120] for f in open_findings[:3]) + rep_note + voice_note).strip(" |"),
+                )
 
-            project.auto_run_last_feedback = {
-                "chapter_number": chapter.chapter_number,
-                "stage": "reading",
-                "revision": attempt,
-                "word_count": draft.word_count,
-                "blockers": blockers_count,
-                "warnings": warnings_count,
-                "updated_at": timezone.now().isoformat(),
-            }
-            project.save(update_fields=["auto_run_last_feedback", "updated_at"])
+            if run_reader:
+                project.auto_run_last_feedback = {
+                    "chapter_number": chapter.chapter_number,
+                    "stage": "reading",
+                    "revision": attempt,
+                    "word_count": draft.word_count,
+                    "blockers": blockers_count,
+                    "warnings": warnings_count,
+                    "updated_at": timezone.now().isoformat(),
+                }
+                project.save(update_fields=["auto_run_last_feedback", "updated_at"])
 
-            critique = ReaderCriticAgent.review(
-                chapter=chapter,
-                prose=draft.prose_content,
-                steering_note=project.auto_run_steering_note,
-                adapter=adapter,
-            )
-            weak_summary = "; ".join(critique.get("weaknesses") or [])
-            cls.log_event(
-                project,
-                "reader",
-                f"Score {critique['score']}/10 (hook {critique.get('hook_strength', '-')}, pacing {critique.get('pacing', '-')}, payoff {critique.get('emotional_payoff', '-')}).",
-                chapter_number=chapter.chapter_number,
-                detail=(
-                    f"Weaknesses: {weak_summary}" if weak_summary else "Looks strong!"
-                ) + (f"\nNext-ch lesson: {critique.get('next_chapter_note')}" if critique.get("next_chapter_note") else ""),
-            )
+                critique = ReaderCriticAgent.review(
+                    chapter=chapter,
+                    prose=draft.prose_content,
+                    steering_note=project.auto_run_steering_note,
+                    adapter=adapter,
+                )
+                weak_summary = "; ".join(critique.get("weaknesses") or [])
+                cls.log_event(
+                    project,
+                    "reader",
+                    f"Score {critique['score']}/10 (hook {critique.get('hook_strength', '-')}, pacing {critique.get('pacing', '-')}, payoff {critique.get('emotional_payoff', '-')}).",
+                    chapter_number=chapter.chapter_number,
+                    detail=(
+                        f"Weaknesses: {weak_summary}" if weak_summary else "Looks strong!"
+                    ) + (f"\nNext-ch lesson: {critique.get('next_chapter_note')}" if critique.get("next_chapter_note") else ""),
+                )
 
-            needs_revision = (critique["score"] < threshold) or (blockers_count > 0)
+            if not run_editor:
+                break
+            needs_revision = (critique.get("score", threshold) < threshold) or (blockers_count > 0)
             limit_reached = (not unlimited_revs) and (attempt >= max_revs)
             if not needs_revision or limit_reached or cls._should_stop(project.id):
                 break
