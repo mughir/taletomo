@@ -111,7 +111,13 @@ class CanonExtractionService:
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError as e:
-            raise CanonExtractionError(f"Extraction response is not valid JSON: {e}") from e
+            match = re.search(r"\{.*\}", raw, re.DOTALL)
+            if not match:
+                raise CanonExtractionError(f"Extraction response is not valid JSON: {e}") from e
+            try:
+                parsed = json.loads(match.group(0))
+            except json.JSONDecodeError as e2:
+                raise CanonExtractionError(f"Extraction response is not valid JSON: {e2}") from e2
         if not isinstance(parsed, dict):
             raise CanonExtractionError("Extraction response must be a JSON object.")
 
@@ -148,8 +154,9 @@ class CanonExtractionService:
             prompt=prompt,
             system_prompt=EXTRACTION_SYSTEM_PROMPT,
             model=extraction_model,
-            max_tokens=2000,
+            max_tokens=3500,
             temperature=0.0,
+            response_format={"type": "json_object"},
         )
         parsed = CanonExtractionService.parse_extraction_response(resp.content)
 

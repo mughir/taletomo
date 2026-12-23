@@ -60,8 +60,10 @@ class AutoPilotService:
         return plan
 
     @staticmethod
-    def get_active_job(chapter: Chapter) -> Optional[GenerationJob]:
-        """Returns any currently pending or generating job for the given chapter."""
+    def reap_expired_jobs(user=None, chapter: Optional[Chapter] = None) -> int:
+        """Marks expired/abandoned active GenerationJobs as FAILED so UI never shows zombies."""
+        from django.utils import timezone
+
         active_statuses = [
             JobStatus.QUEUED,
             JobStatus.PREPARING_CONTEXT,
@@ -70,10 +72,49 @@ class AutoPilotService:
             JobStatus.CHECKING,
             JobStatus.EXTRACTING,
         ]
-        return GenerationJob.objects.filter(
-            target_chapter_id=chapter.id,
-            status__in=active_statuses,
-        ).order_by("-created_at").first()
+        qs = GenerationJob.objects.filter(status__in=active_statuses)
+        if user is not None:
+            qs = qs.filter(user=user)
+        if chapter is not None:
+            qs = qs.filter(target_chapter_id=chapter.id)
+
+        now = timezone.now()
+        reaped = 0
+        for job in qs:
+            if job.lease_expires_at and job.lease_expires_at < now:
+                job.status = JobStatus.FAILED
+                job.error_message = "Job lease expired (worker interrupted)."
+                job.stage = "Interrupted"
+                job.save(update_fields=["status", "error_message", "stage", "updated_at"])
+                reaped += 1
+            elif not job.lease_expires_at and (now - job.updated_at).total_seconds() > 600:
+                job.status = JobStatus.FAILED
+                job.error_message = "Job timed out without starting."
+                job.stage = "Timed out"
+                job.save(update_fields=["status", "error_message", "stage", "updated_at"])
+                reaped += 1
+        return reaped
+
+    @staticmethod
+    def get_active_job(chapter: Chapter) -> Optional[GenerationJob]:
+        """Returns any currently live pending or generating job for the given chapter."""
+        AutoPilotService.reap_expired_jobs(chapter=chapter)
+        active_statuses = [
+            JobStatus.QUEUED,
+            JobStatus.PREPARING_CONTEXT,
+            JobStatus.SUBMITTED,
+            JobStatus.GENERATING,
+            JobStatus.CHECKING,
+            JobStatus.EXTRACTING,
+        ]
+        return (
+            GenerationJob.objects.filter(
+                target_chapter_id=chapter.id,
+                status__in=active_statuses,
+            )
+            .order_by("-created_at")
+            .first()
+        )
 
     @staticmethod
     def start_chapter_generation(project: Project, chapter: Chapter, user) -> GenerationJob:

@@ -14,8 +14,8 @@
   </div>
 
   <div style="display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap;">
-    <a href="{% url 'taletomo:project_read' project.id %}" class="btn btn-primary btn-sm btn-cta" title="Read novel in distraction-free Reader Mode">
-      📖 Read Mode <span class="btn-cta-chip" aria-hidden="true">→</span>
+    <a href="{% url 'taletomo:project_read' project.id %}" class="btn btn-primary btn-sm btn-cta" title="Read novel in Reader Mode">
+      Read Mode <span class="btn-cta-chip" aria-hidden="true">→</span>
     </a>
 
     <!-- Re-plan frontier horizon button -->
@@ -95,17 +95,21 @@
           </td>
           <td class="is-muted">
             {% if ch.plan %}
-              {{ ch.plan.objectives|length }} objectives • {{ ch.plan.scenes.count }} scenes
+              {{ ch.plan.objectives|length }} objective{{ ch.plan.objectives|length|pluralize }} · {{ ch.plan.scenes.count }} scene{{ ch.plan.scenes.count|pluralize }}
             {% else %}
               (No contract)
             {% endif %}
           </td>
           <td class="cell-actions">
             {% if ch.active_draft_id or ch.drafts.exists %}
-              <a href="{% url 'taletomo:chapter_read' project.id ch.id %}" class="btn btn-secondary btn-sm" title="Read in distraction-free Reader Mode">📖 Read</a>
+              <a href="{% url 'taletomo:chapter_read' project.id ch.id %}" class="btn btn-secondary btn-sm">Read</a>
             {% endif %}
-            <a href="{% url 'taletomo:chapter_plan' project.id ch.id %}" class="btn btn-secondary btn-sm">Contract</a>
-            <a href="{% url 'taletomo:chapter_edit' project.id ch.id %}" class="btn btn-primary btn-sm">Write / review</a>
+            <a href="{% url 'taletomo:chapter_plan' project.id ch.id %}" class="btn btn-outline btn-sm">Contract</a>
+            {% if ch.status == 'locked' %}
+              <a href="{% url 'taletomo:chapter_edit' project.id ch.id %}" class="btn btn-secondary btn-sm">View</a>
+            {% else %}
+              <a href="{% url 'taletomo:chapter_edit' project.id ch.id %}" class="btn btn-primary btn-sm">Write / review</a>
+            {% endif %}
           </td>
         </tr>
       {% empty %}

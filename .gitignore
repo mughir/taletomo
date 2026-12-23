@@ -40,3 +40,6 @@ Thumbs.db
 # Celery beat runtime state (bind-mounted container writes it into the source dir)
 celerybeat-schedule
 celerybeat-schedule.db
+
+# Automatic runtime backup snapshots
+storage/backups/

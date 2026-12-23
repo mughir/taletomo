@@ -9,7 +9,7 @@
   <p>Bring-your-own-key model providers. All credentials are encrypted at rest with authenticated Fernet (AES-128-CBC + HMAC-SHA256) encryption.</p>
 </header>
 
-<div class="split-grid">
+<div class="providers-grid">
   <div>
     <div class="card">
       <div class="card-header">
@@ -34,18 +34,67 @@
                 <div><strong>Endpoint:</strong> <code>{{ c.endpoint_url }}</code></div>
                 <div><strong>Masked key:</strong> <code>{{ c.get_masked_key }}</code></div>
                 <div style="margin-top: 0.5rem;">
-                  <strong>Task Model Routing:</strong>
-                  <ul style="list-style: none; padding-left: 0; margin-top: 0.25rem; font-size: 0.85rem;">
-                    <li>✍️ <strong>Drafting:</strong> <code>{{ c.default_drafting_model }}</code></li>
-                    <li>🗺️ <strong>Planning:</strong> <code>{{ c.default_planning_model }}</code></li>
-                    <li>🔍 <strong>Extraction:</strong> <code>{{ c.default_extraction_model }}</code></li>
-                    <li>🛡️ <strong>Critique:</strong> <code>{{ c.default_critique_model }}</code></li>
-                    <li>💡 <strong>Co-Pilot:</strong> <code>{{ c.default_copilot_model }}</code></li>
+                  <strong>Agent Model Routing:</strong>
+                  <ul style="list-style: none; padding-left: 0; margin-top: 0.25rem; font-size: 0.83rem; display: grid; gap: 3px;">
+                    <li><strong>Writer</strong> (drafting): <code>{{ c.default_drafting_model }}</code></li>
+                    <li><strong>Architect</strong> (planning): <code>{{ c.default_planning_model }}</code></li>
+                    <li><strong>World Steward</strong> (extraction): <code>{{ c.default_extraction_model }}</code></li>
+                    <li><strong>Reader Critic</strong> (critique): <code>{{ c.default_critique_model }}</code></li>
+                    <li><strong>Editor</strong> (co-pilot &amp; revision): <code>{{ c.default_copilot_model }}</code></li>
                   </ul>
                 </div>
-                <div style="font-size: 0.85rem; color: var(--ink-soft);">
-                  <strong>Spending Caps:</strong> Daily: ${{ c.daily_cost_limit_usd }} | Monthly: ${{ c.monthly_cost_limit_usd }}
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid var(--hairline-soft);font-size: 0.82rem; color: var(--ink-soft);">
+                  <span><strong>Caps:</strong> ${{ c.daily_cost_limit_usd|floatformat:2 }} / day · ${{ c.monthly_cost_limit_usd|floatformat:2 }} / mo</span>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                    <button type="button" class="btn btn-outline btn-sm" onclick="testProviderConn('{{ c.id }}', this)">Test</button>
+                    {% if not c.is_default %}
+                      <form method="post" action="{% url 'taletomo:settings_provider_manage' %}" style="margin:0;">
+                        {% csrf_token %}
+                        <input type="hidden" name="config_id" value="{{ c.id }}">
+                        <input type="hidden" name="action" value="set_default">
+                        <button type="submit" class="btn btn-secondary btn-sm">Set default</button>
+                      </form>
+                    {% else %}
+                      <span class="badge badge-primary">Default</span>
+                    {% endif %}
+                    <form method="post" action="{% url 'taletomo:settings_provider_manage' %}" style="margin:0;">
+                      {% csrf_token %}
+                      <input type="hidden" name="config_id" value="{{ c.id }}">
+                      <input type="hidden" name="action" value="toggle_active">
+                      <button type="submit" class="btn btn-outline btn-sm">{% if c.is_active %}Disable{% else %}Enable{% endif %}</button>
+                    </form>
+                    <form method="post" action="{% url 'taletomo:settings_provider_manage' %}" onsubmit="return confirm('Delete provider \'{{ c.name|escapejs }}\'?');" style="margin:0;">
+                      {% csrf_token %}
+                      <input type="hidden" name="config_id" value="{{ c.id }}">
+                      <input type="hidden" name="action" value="delete">
+                      <button type="submit" class="btn btn-secondary btn-sm btn-stop-outline">Delete</button>
+                    </form>
+                  </div>
                 </div>
+                <details style="margin-top:8px;">
+                  <summary style="cursor:pointer;font-size:0.79rem;font-weight:600;color:var(--primary);">Edit provider / rotate key ▾</summary>
+                  <form method="post" action="{% url 'taletomo:settings_provider_manage' %}" style="margin-top:8px;padding:10px;border-radius:8px;background:var(--paper-deep);display:grid;gap:6px;">
+                    {% csrf_token %}
+                    <input type="hidden" name="config_id" value="{{ c.id }}">
+                    <input type="hidden" name="action" value="edit">
+                    <input type="text" name="name" value="{{ c.name }}" class="form-control" placeholder="Provider name">
+                    <input type="url" name="endpoint_url" value="{{ c.endpoint_url }}" class="form-control" placeholder="Endpoint URL">
+                    <input type="password" name="api_key" class="form-control" placeholder="New API key (leave blank to keep current)">
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+                      <input type="text" name="drafting_model" value="{{ c.default_drafting_model }}" class="form-control" title="Writer (drafting)" placeholder="Writer model">
+                      <input type="text" name="planning_model" value="{{ c.default_planning_model }}" class="form-control" title="Architect (planning)" placeholder="Architect model">
+                      <input type="text" name="extraction_model" value="{{ c.default_extraction_model }}" class="form-control" title="World Steward (extraction)" placeholder="Steward model">
+                      <input type="text" name="critique_model" value="{{ c.default_critique_model }}" class="form-control" title="Reader Critic (critique)" placeholder="Reader model">
+                      <input type="text" name="copilot_model" value="{{ c.default_copilot_model }}" class="form-control" title="Editor (co-pilot)" placeholder="Editor model">
+                      <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
+                        <input type="number" step="0.50" name="daily_cost_limit_usd" value="{{ c.daily_cost_limit_usd|floatformat:2 }}" class="form-control" title="Daily cap $">
+                        <input type="number" step="1.00" name="monthly_cost_limit_usd" value="{{ c.monthly_cost_limit_usd|floatformat:2 }}" class="form-control" title="Monthly cap $">
+                      </div>
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm">Save changes</button>
+                  </form>
+                </details>
+                <div id="test-result-{{ c.id }}" style="font-size:0.79rem;margin-top:6px;"></div>
               </div>
             </div>
           {% endfor %}
@@ -90,34 +139,34 @@
         <div class="form-group">
           <label for="id_api_key" class="form-label">API key</label>
           <input type="password" id="id_api_key" name="api_key" class="form-control" placeholder="sk-...">
-          <small class="field-note">Encrypted at rest with AES-GCM. Never shown after save.</small>
+          <small class="field-note">Encrypted at rest with Fernet (AES-128-CBC + HMAC-SHA256). Never shown after save.</small>
         </div>
 
         <fieldset style="border: 1px solid var(--hairline); border-radius: 6px; padding: 0.75rem 1rem; margin-bottom: 1rem;">
           <legend style="font-size: 0.9rem; font-weight: 600; padding: 0 0.5rem;">Task-Specific Model Routing</legend>
           
           <div class="form-group" style="margin-bottom: 0.5rem;">
-            <label for="id_drafting_model" class="form-label">Drafting model (creative long-context)</label>
+            <label for="id_drafting_model" class="form-label">Drafting model — Writer agent</label>
             <input type="text" id="id_drafting_model" name="drafting_model" class="form-control" value="gpt-4o" placeholder="e.g. gpt-4o, claude-3-5-sonnet">
           </div>
 
           <div class="form-group" style="margin-bottom: 0.5rem;">
-            <label for="id_planning_model" class="form-label">Planning model (deep reasoning)</label>
+            <label for="id_planning_model" class="form-label">Planning model — Architect agent</label>
             <input type="text" id="id_planning_model" name="planning_model" class="form-control" value="gpt-4o" placeholder="e.g. gpt-4o, o1-preview">
           </div>
 
           <div class="form-group" style="margin-bottom: 0.5rem;">
-            <label for="id_extraction_model" class="form-label">Canon extraction model (fast &amp; economical)</label>
+            <label for="id_extraction_model" class="form-label">Canon extraction model — World Steward agent</label>
             <input type="text" id="id_extraction_model" name="extraction_model" class="form-control" value="gpt-4o-mini" placeholder="e.g. gpt-4o-mini, claude-3-5-haiku">
           </div>
 
           <div class="form-group" style="margin-bottom: 0.5rem;">
-            <label for="id_critique_model" class="form-label">Continuity critique model</label>
+            <label for="id_critique_model" class="form-label">Continuity &amp; critique model — Reader Critic agent</label>
             <input type="text" id="id_critique_model" name="critique_model" class="form-control" value="gpt-4o-mini" placeholder="e.g. gpt-4o-mini, gemini-1.5-flash">
           </div>
 
           <div class="form-group" style="margin-bottom: 0;">
-            <label for="id_copilot_model" class="form-label">Writing studio co-pilot model</label>
+            <label for="id_copilot_model" class="form-label">Co-pilot &amp; revision model — Editor agent</label>
             <input type="text" id="id_copilot_model" name="copilot_model" class="form-control" value="gpt-4o" placeholder="e.g. gpt-4o, claude-3-5-sonnet">
           </div>
         </fieldset>
@@ -138,4 +187,33 @@
     </div>
   </div>
 </div>
+<script>
+async function testProviderConn(configId, btn) {
+  const out = document.getElementById('test-result-' + configId);
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Testing…';
+  out.textContent = '';
+  try {
+    const fd = new FormData();
+    fd.append('config_id', configId);
+    fd.append('csrfmiddlewaretoken', document.querySelector('[name=csrfmiddlewaretoken]').value);
+    const res = await fetch("{% url 'taletomo:test_provider' %}", { method: 'POST', body: fd, credentials: 'same-origin' });
+    const data = await res.json();
+    if (data.success && data.result && data.result.valid) {
+      out.style.color = 'var(--success)';
+      out.textContent = 'Connected — ' + ((data.result.models || []).length) + ' models visible.';
+    } else {
+      out.style.color = 'var(--danger)';
+      out.textContent = 'Failed: ' + ((data.result && data.result.error) || data.error || 'Unknown error');
+    }
+  } catch (e) {
+    out.style.color = 'var(--danger)';
+    out.textContent = 'Request failed: ' + e;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+</script>
 {% endblock %}

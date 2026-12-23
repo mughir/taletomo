@@ -76,12 +76,94 @@ class Project(UUIDModel):
         max_length=20, choices=ProjectStatus.choices, default=ProjectStatus.ACTIVE
     )
 
+    # Autonomous Writer -> Editor -> Reader continuous-improvement runner state
+    class AutoRunStatus(models.TextChoices):
+        IDLE = "idle", "Idle"
+        RUNNING = "running", "Running"
+        PAUSED = "paused", "Paused"
+        STOPPED = "stopped", "Stopped"
+        COMPLETED = "completed", "Completed"
+        ERROR = "error", "Error"
+
+    auto_run_status = models.CharField(
+        max_length=20, choices=AutoRunStatus.choices, default=AutoRunStatus.IDLE
+    )
+    auto_run_target_chapter = models.PositiveIntegerField(
+        default=800,
+        validators=[MinValueValidator(1), MaxValueValidator(4000)],
+    )
+    auto_run_current_chapter = models.PositiveIntegerField(default=0)
+    auto_run_quality_threshold = models.PositiveSmallIntegerField(
+        default=7,
+        validators=[MinValueValidator(1), MaxValueValidator(10)],
+    )
+    auto_run_max_revisions = models.PositiveSmallIntegerField(
+        default=2,
+        validators=[MinValueValidator(0), MaxValueValidator(10)],
+    )
+    auto_run_pause_every = models.PositiveSmallIntegerField(
+        default=0,
+        help_text="0 = run continuously until target or manual stop; otherwise pause after N chapters.",
+    )
+    auto_run_token_limit = models.PositiveIntegerField(
+        default=0,
+        help_text="0 = unlimited; otherwise pause Auto-Run once project confirmed tokens reach this cap.",
+    )
+    auto_run_cost_limit_usd = models.DecimalField(
+        max_digits=8,
+        decimal_places=2,
+        default=0,
+        help_text="0 = unlimited; otherwise pause Auto-Run once estimated cost reaches this cap.",
+    )
+    last_read_chapter_number = models.PositiveIntegerField(default=0)
+    last_read_scroll_pct = models.PositiveSmallIntegerField(default=0)
+    auto_run_stop_requested = models.BooleanField(default=False)
+    auto_run_steering_note = models.TextField(
+        blank=True,
+        default="",
+        help_text="Author direction injected into Writer, Editor, and Reader agents.",
+    )
+    auto_run_last_feedback = models.JSONField(default=dict, blank=True)
+    auto_run_log = models.JSONField(default=list, blank=True)
+    auto_run_heartbeat = models.DateTimeField(null=True, blank=True)
+    story_ledger = models.JSONField(default=dict, blank=True)
+    auto_run_error = models.TextField(blank=True, default="")
+
 
     class Meta:
         ordering = ["-updated_at"]
 
     def __str__(self):
         return f"{self.title} ({self.target_chapters} chs)"
+
+
+class AgentLog(UUIDModel):
+    """Persistent, indexed per-chapter thought log for the Autonomous Agent Studio."""
+
+    project = models.ForeignKey(
+        Project, on_delete=models.CASCADE, related_name="agent_logs"
+    )
+    chapter_number = models.PositiveIntegerField(null=True, blank=True, db_index=True)
+    role = models.CharField(max_length=24, db_index=True)
+    message = models.TextField()
+    detail = models.TextField(blank=True, default="")
+
+    class Meta:
+        ordering = ["created_at"]
+        indexes = [
+            models.Index(fields=["project", "chapter_number", "created_at"]),
+            models.Index(fields=["project", "role", "created_at"]),
+        ]
+
+    def to_dict(self) -> dict:
+        return {
+            "id": str(self.id),
+            "ts": self.created_at.strftime("%H:%M:%S"),
+            "role": self.role,
+            "chapter": self.chapter_number,
+            "message": self.message,
+            "detail": self.detail,
+        }
 
 
 class SeriesBible(UUIDModel):
@@ -186,6 +268,11 @@ class Chapter(UUIDModel):
     # Current accepted prose summary and word count
     current_word_count = models.PositiveIntegerField(default=0)
     current_summary = models.TextField(blank=True, default="")
+    author_notes = models.TextField(
+        blank=True,
+        default="",
+        help_text="Pinned per-chapter notes injected into Editor & Architect when revising this chapter.",
+    )
     active_draft_id = models.UUIDField(null=True, blank=True)
 
     class Meta:

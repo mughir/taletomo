@@ -1,0 +1,1727 @@
+"""Autonomous multi-agent novel studio: Writer -> Editor -> Reader continuous-improvement loop."""
+
+import difflib
+import json
+import logging
+import re
+import threading
+import uuid
+from typing import Any, Dict, List, Optional
+
+from django.contrib.auth import get_user_model
+from django.db import close_old_connections, models
+from django.utils import timezone
+from pydantic import BaseModel, Field, ValidationError
+
+from taletomo.canon.models import Character, CharacterRelationship, CharacterRole, Faction, Item, Location, PlotThread, find_project_character
+from taletomo.consistency.checker import ContinuityChecker
+from taletomo.consistency.models import ContinuityFinding, FindingSeverity, FindingStatus
+from taletomo.context.budget import BudgetCalculator
+from taletomo.generation.models import DraftArtifact, DraftStatus, GenerationJob, JobStatus
+from taletomo.generation.pipeline import GenerationPipeline
+from taletomo.planning.autopilot import AutoPilotService
+from taletomo.planning.models import AgentLog, Chapter, ChapterPlan, Project, ScenePlan
+from taletomo.planning.services import PlanningService
+from taletomo.providers.adapters import BaseProviderAdapter, ProviderGateway
+
+logger = logging.getLogger(__name__)
+User = get_user_model()
+
+# Process-local registry so we never spawn two concurrent runner threads for the same project
+_RUNNER_LOCK = threading.Lock()
+_ACTIVE_RUNNERS: Dict[str, threading.Thread] = {}
+
+
+def _extract_json_object(raw: str) -> Dict[str, Any]:
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", text, re.DOTALL)
+        if not match:
+            return {}
+        try:
+            parsed = json.loads(match.group(0))
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+
+
+_COMMON_ENTITY_SUFFIXES = re.compile(
+    r"\b(corp|corporation|inc|incorporated|ltd|limited|llc|co|company|group|holdings|house|clan|sect|order|guild|city|district|province|empire|kingdom)\b",
+    re.IGNORECASE,
+)
+
+_STOPWORDS = frozenset({
+    "the", "and", "that", "with", "from", "into", "over", "under", "about", "after",
+    "before", "their", "there", "which", "would", "could", "should", "have", "been",
+    "were", "they", "them", "this", "what", "when", "where", "your", "some", "than",
+    "then", "just", "only", "very", "like", "more", "most", "also", "back", "down",
+})
+
+
+def compute_word_count_directive(actual_words: int, target_words: int, tolerance_pct: int = 15) -> str:
+    """Returns a concrete trim/expand instruction when draft length drifts outside tolerance."""
+    if not target_words or target_words <= 0:
+        return ""
+    min_w = int(target_words * (100 - tolerance_pct) / 100)
+    max_w = int(target_words * (100 + tolerance_pct) / 100)
+    if actual_words > max_w:
+        diff = actual_words - target_words
+        return f"Draft is {actual_words} words (target ~{target_words}). Trim roughly {diff} words by tightening filler while keeping every key beat."
+    if actual_words < min_w:
+        diff = target_words - actual_words
+        return f"Draft is {actual_words} words (target ~{target_words}). Expand roughly {diff} words with grounded sensory detail and sharper subtext."
+    return ""
+
+
+def is_generic_chapter_title(title: str) -> bool:
+    cleaned = (title or "").strip()
+    if not cleaned:
+        return True
+    return bool(re.match(r"^(?:chapter|ch\.?)\s*\d+$", cleaned, re.IGNORECASE))
+
+
+def audit_voice_and_pov_drift(prose: str, pov: str = "", tense: str = "") -> List[str]:
+    """Deterministic POV, tense, and dialogue-balance checker (zero LLM cost)."""
+    warnings: List[str] = []
+    if not prose or len(prose.split()) < 80:
+        return warnings
+
+    # Strip quoted dialogue so we only inspect narration for POV/tense slips
+    narration = re.sub(r'["“][^"”]*["”]', " ", prose)
+    narration = re.sub(r"(?<!\w)'[^'\n]{2,}'(?!\w)", " ", narration)
+    narr_words = re.findall(r"[a-zA-Z']+", narration.lower())
+    if not narr_words:
+        return warnings
+
+    pov_l = (pov or "").lower()
+    if "third" in pov_l:
+        first_person = sum(1 for w in narr_words if w in ("i", "me", "my", "mine", "myself"))
+        if first_person >= 4:
+            warnings.append(f"Possible POV slip: {first_person} first-person pronoun(s) in third-person narration.")
+    elif "first" in pov_l:
+        first_person = sum(1 for w in narr_words if w in ("i", "me", "my", "mine", "myself"))
+        if first_person == 0 and len(narr_words) >= 120:
+            warnings.append("Possible POV slip: zero first-person pronouns in first-person narration.")
+
+    tense_l = (tense or "").lower()
+    if "past" in tense_l:
+        present_markers = sum(1 for w in narr_words if w in ("walks", "runs", "says", "stares", "looks", "holds", "turns"))
+        past_markers = sum(1 for w in narr_words if w in ("walked", "ran", "said", "stared", "looked", "held", "turned"))
+        if present_markers >= 5 and present_markers > past_markers:
+            warnings.append("Possible tense drift: present-tense verbs outnumber past-tense verbs in narration.")
+
+    quoted_chars = sum(len(m.group(0)) for m in re.finditer(r'["“][^"”]*["”]', prose))
+    dialogue_ratio = quoted_chars / max(1, len(prose))
+    if dialogue_ratio > 0.78:
+        warnings.append(f"High dialogue ratio ({int(dialogue_ratio * 100)}%); add grounding beats/setting.")
+    elif dialogue_ratio < 0.05 and len(prose.split()) >= 500:
+        warnings.append(f"Very low dialogue ratio ({int(dialogue_ratio * 100)}%); consider live character exchanges.")
+    return warnings
+
+
+def detect_repeated_phrases(
+    prose: str,
+    recent_texts: List[str],
+    min_ngram: int = 4,
+    max_results: int = 6,
+) -> List[str]:
+    """Fast deterministic cross-chapter phrase repetition detector (zero LLM cost).
+
+    Finds 4-grams in ``prose`` that already appeared in recent chapters or repeat
+    excessively inside the current chapter, filtering out trivial stopword phrases.
+    """
+    def _ngrams(text: str) -> Dict[str, int]:
+        words = re.findall(r"[a-z]{2,}", (text or "").lower())
+        counts: Dict[str, int] = {}
+        for i in range(len(words) - min_ngram + 1):
+            gram = words[i : i + min_ngram]
+            content_words = sum(1 for w in gram if w not in _STOPWORDS)
+            if content_words < 2:
+                continue
+            key = " ".join(gram)
+            counts[key] = counts.get(key, 0) + 1
+        return counts
+
+    current_counts = _ngrams(prose)
+    if not current_counts:
+        return []
+
+    recent_grams = set()
+    for txt in recent_texts:
+        recent_grams.update(_ngrams(txt).keys())
+
+    flagged: List[tuple[int, str]] = []
+    for gram, cnt in current_counts.items():
+        if gram in recent_grams or cnt >= 3:
+            score = cnt + (2 if gram in recent_grams else 0)
+            flagged.append((score, gram))
+
+    flagged.sort(key=lambda item: (-item[0], item[1]))
+    return [g for _, g in flagged[:max_results]]
+
+
+def _normalize_entity_name(name: str) -> str:
+    """Normalizes entity names for alias/suffix-aware deduplication across all genres."""
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", (name or "").lower())
+    cleaned = _COMMON_ENTITY_SUFFIXES.sub(" ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _is_duplicate_entity(candidate: str, existing_names: List[str], threshold: float = 0.84) -> bool:
+    """Returns True if candidate matches an existing name/alias by exact, normalized, or fuzzy match."""
+    cand_raw = (candidate or "").strip().lower()
+    if not cand_raw:
+        return True
+    cand_norm = _normalize_entity_name(candidate)
+    for ex in existing_names:
+        ex_raw = (ex or "").strip().lower()
+        if not ex_raw:
+            continue
+        if cand_raw == ex_raw:
+            return True
+        ex_norm = _normalize_entity_name(ex)
+        if cand_norm and ex_norm and cand_norm == ex_norm:
+            return True
+        if cand_norm and ex_norm and len(cand_norm) >= 4 and len(ex_norm) >= 4:
+            if difflib.SequenceMatcher(None, cand_norm, ex_norm).ratio() >= threshold:
+                return True
+    return False
+
+
+class _ScenePlanSchema(BaseModel):
+    scene_order: int = 1
+    objective: str = ""
+    conflict: str = ""
+    estimated_words: int = 400
+
+
+class _ArchitectPlanSchema(BaseModel):
+    title: str = ""
+    objectives: List[str] = Field(default_factory=list)
+    required_beats: List[str] = Field(default_factory=list)
+    prohibited_outcomes: List[str] = Field(default_factory=list)
+    scenes: List[_ScenePlanSchema] = Field(default_factory=list)
+
+
+class _LedgerSchema(BaseModel):
+    date: str = ""
+    current_arc: str = ""
+    resources: str = ""
+    stakes: str = ""
+    position: str = ""
+    holdings: List[str] = Field(default_factory=list)
+    summary_note: str = ""
+
+
+class _WorldStewardSchema(BaseModel):
+    ledger: _LedgerSchema = Field(default_factory=_LedgerSchema)
+    new_characters: List[Dict[str, Any]] = Field(default_factory=list)
+    new_factions: List[Dict[str, Any]] = Field(default_factory=list)
+    new_locations: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+def _generate_validated_json(
+    adapter: BaseProviderAdapter,
+    prompt: str,
+    system_prompt: str,
+    schema_cls,
+    model: Optional[str] = None,
+    max_tokens: int = 1600,
+    temperature: float = 0.2,
+    retries: int = 1,
+):
+    """Calls provider expecting JSON matching schema_cls; retries once with error feedback if invalid."""
+    last_err = ""
+    for attempt in range(retries + 1):
+        current_prompt = (
+            prompt
+            if attempt == 0
+            else f"{prompt}\n\nPREVIOUS OUTPUT FAILED VALIDATION ({last_err}). Return ONLY valid JSON matching the schema."
+        )
+        resp = adapter.generate_text(
+            prompt=current_prompt,
+            system_prompt=system_prompt,
+            model=model,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            response_format={"type": "json_object"},
+        )
+        raw = _extract_json_object(resp.content)
+        if not raw:
+            last_err = "empty or unparseable JSON object"
+            continue
+        try:
+            return schema_cls.model_validate(raw), raw
+        except ValidationError as exc:
+            last_err = str(exc.errors()[:2])
+    raise ValueError(f"Agent failed schema validation after {retries + 1} attempts: {last_err}")
+
+
+class ArchitectPlannerAgent:
+    """Designs concrete, escalating chapter contracts & scenes before the Writer drafts."""
+
+    PLACEHOLDER_MARKERS = (
+        "opening beat and narrative establishment",
+        "development, escalation, and hook",
+    )
+
+    @classmethod
+    def needs_planning(cls, chapter: Chapter) -> bool:
+        plan = getattr(chapter, "plan", None)
+        if not plan:
+            return True
+        if not plan.objectives or not plan.required_beats:
+            return True
+        scenes = list(plan.scenes.all())
+        if not scenes:
+            return True
+        return any(
+            marker in (sc.objective or "").lower()
+            for sc in scenes
+            for marker in cls.PLACEHOLDER_MARKERS
+        )
+
+    @classmethod
+    def plan_chapter(
+        cls,
+        chapter: Chapter,
+        steering_note: str = "",
+        adapter: Optional[BaseProviderAdapter] = None,
+    ) -> ChapterPlan:
+        project = chapter.project
+        if adapter is None:
+            adapter = ProviderGateway.get_adapter(user=project.owner, project=project)
+
+        model_name = None
+        if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
+            model_name = adapter.config.get_model_for_task("planning")
+
+        prev_chapters = list(
+            Chapter.objects.filter(
+                project=project, chapter_number__lt=chapter.chapter_number
+            )
+            .order_by("-chapter_number")[:3]
+            .values("chapter_number", "title", "current_summary")
+        )
+        prev_chapters.reverse()
+        recent_ctx = "\n".join(
+            f"- Ch {c['chapter_number']} ({c['title'] or 'Untitled'}): {(c['current_summary'] or '')[:240]}"
+            for c in prev_chapters
+        ) or "- This is the opening chapter."
+
+        characters = list(project.characters.values_list("name", "role", "goals")[:8])
+        cast_ctx = "\n".join(f"- {n} ({r}): {(g or '')[:120]}" for n, r, g in characters) or "- None listed."
+
+        bible = getattr(project, "bible", None)
+        setting = bible.world_setting[:400] if bible else ""
+        ledger = project.story_ledger or {}
+        ledger_block = (
+            f"\nStory Ledger (current canon state):\n{json.dumps(ledger, ensure_ascii=False)}\n"
+            if ledger
+            else ""
+        )
+        # #6: Surface dormant plot threads & unused Chekhov's Guns so subplots aren't forgotten
+        dormant_notes: List[str] = []
+        for t in PlotThread.objects.filter(
+            project=project, status__in=[PlotThread.Status.OPEN, PlotThread.Status.PROGRESSING]
+        )[:15]:
+            gap = chapter.chapter_number - (t.last_mentioned_chapter or t.setup_chapter or 0)
+            if gap >= max(3, t.dormancy_threshold or 5):
+                linked = list(Item.objects.filter(plot_thread=t, is_destroyed=False).values_list("name", flat=True)[:3])
+                item_str = f" (linked item: {', '.join(linked)})" if linked else ""
+                dormant_notes.append(f"- {t.title} [unmentioned {gap} chs]{item_str}")
+        dormant_block = (
+            "\nDormant Plot Threads / Chekhov's Guns (consider weaving back in):\n"
+            + "\n".join(dormant_notes[:5])
+            + "\n"
+            if dormant_notes
+            else ""
+        )
+        # #10: Pinned per-chapter author note
+        chapter_note_block = (
+            f"\nPinned Author Note for Chapter {chapter.chapter_number}:\n{chapter.author_notes.strip()}\n"
+            if (chapter.author_notes or "").strip()
+            else ""
+        )
+        target_words = project.target_words_per_chapter or 800
+        steering_block = f"\nAuthor Steering Direction:\n{steering_note.strip()}\n" if steering_note.strip() else ""
+
+        prompt = (
+            "TASK: ARCHITECT_PLAN_CHAPTER\n"
+            f"Novel: {project.title} | Genre: {project.genre} | Tone: {project.tone}\n"
+            f"Setting: {setting}\n"
+            f"Chapter Number: {chapter.chapter_number} of {project.target_chapters}\n"
+            f"Target Words: ~{target_words}\n"
+            f"{ledger_block}"
+            f"{dormant_block}"
+            f"{chapter_note_block}"
+            f"{steering_block}\n"
+            f"Cast:\n{cast_ctx}\n\n"
+            f"Recent Chapters:\n{recent_ctx}\n\n"
+            "Design a crisp, concrete plan for this chapter that escalates the plot and advances the story's core arc.\n"
+            "Return ONLY valid JSON with these exact keys:\n"
+            "{\n"
+            '  "title": "<evocative chapter title>",\n'
+            '  "objectives": ["<2-3 concrete story goals>"],\n'
+            '  "required_beats": ["<3-4 specific scene beats>"],\n'
+            '  "prohibited_outcomes": ["<1-2 things NOT to do yet>"],\n'
+            '  "scenes": [\n'
+            '    {"scene_order": 1, "objective": "<specific goal>", "conflict": "<specific tension>", "estimated_words": <int>},\n'
+            '    {"scene_order": 2, "objective": "<specific goal>", "conflict": "<specific tension>", "estimated_words": <int>}\n'
+            "  ]\n"
+            "}"
+        )
+
+        validated_plan, data = _generate_validated_json(
+            adapter=adapter,
+            prompt=prompt,
+            system_prompt=(
+                "You are the Lead Story Architect for a long-form serialized novel. "
+                "Create escalating, non-repetitive chapter plans that honor continuity and advance time naturally. "
+                "Respond with valid JSON only."
+            ),
+            schema_cls=_ArchitectPlanSchema,
+            model=model_name,
+            max_tokens=1500,
+            temperature=0.4,
+            retries=1,
+        )
+
+        plan, _ = ChapterPlan.objects.get_or_create(
+            chapter=chapter,
+            defaults={"target_words": target_words},
+        )
+        if data.get("title"):
+            chapter.title = str(data["title"])[:200]
+            chapter.save(update_fields=["title", "updated_at"])
+
+        if isinstance(data.get("objectives"), list) and data["objectives"]:
+            plan.objectives = [str(o) for o in data["objectives"][:5]]
+        if isinstance(data.get("required_beats"), list) and data["required_beats"]:
+            plan.required_beats = [str(b) for b in data["required_beats"][:6]]
+        if isinstance(data.get("prohibited_outcomes"), list) and data["prohibited_outcomes"]:
+            plan.prohibited_outcomes = [str(p) for p in data["prohibited_outcomes"][:4]]
+        plan.target_words = target_words
+        plan.status = ChapterPlan.Status.APPROVED
+        plan.save()
+
+        scenes_data = data.get("scenes")
+        if isinstance(scenes_data, list) and scenes_data:
+            plan.scenes.all().delete()
+            half = max(350, target_words // max(1, len(scenes_data)))
+            for idx, sc in enumerate(scenes_data[:3], start=1):
+                if not isinstance(sc, dict):
+                    continue
+                ScenePlan.objects.create(
+                    chapter_plan=plan,
+                    scene_order=idx,
+                    objective=str(sc.get("objective") or f"Advance Chapter {chapter.chapter_number}"),
+                    conflict=str(sc.get("conflict") or "Escalating conflict"),
+                    estimated_words=int(sc.get("estimated_words") or half),
+                )
+
+        return plan
+
+
+class ReaderCriticAgent:
+    """Evaluates a chapter draft from a reader's perspective for continuous improvement."""
+
+    @staticmethod
+    def review(
+        chapter: Chapter,
+        prose: str,
+        steering_note: str = "",
+        adapter: Optional[BaseProviderAdapter] = None,
+    ) -> Dict[str, Any]:
+        project = chapter.project
+        if adapter is None:
+            adapter = ProviderGateway.get_adapter(user=project.owner, project=project)
+
+        model_name = None
+        if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
+            model_name = adapter.config.get_model_for_task("critique")
+
+        steering_block = f"\nAuthor Steering Direction:\n{steering_note.strip()}\n" if steering_note.strip() else ""
+        prompt = (
+            "TASK: READER_CRITIC_REVIEW\n"
+            f"Novel: {project.title} | Genre: {project.genre} | Tone: {project.tone}\n"
+            f"Chapter {chapter.chapter_number}: {chapter.title or 'Untitled'}\n"
+            f"{steering_block}\n"
+            "Read the chapter draft below as an engaged, demanding web-novel reader.\n"
+            "Return ONLY valid JSON with these exact keys:\n"
+            "{\n"
+            '  "score": <integer 1-10 overall reader satisfaction>,\n'
+            '  "hook_strength": <integer 1-10>,\n'
+            '  "pacing": <integer 1-10>,\n'
+            '  "emotional_payoff": <integer 1-10>,\n'
+            '  "strengths": [<1-3 short bullets>],\n'
+            '  "weaknesses": [<1-3 concrete issues to fix>],\n'
+            '  "revision_instructions": "<concise directive for the Editor to improve THIS chapter>",\n'
+            '  "next_chapter_note": "<1 sentence lesson to carry into the NEXT chapter>"\n'
+            "}\n\n"
+            "CHAPTER DRAFT:\n"
+            f"{prose}"
+        )
+
+        resp = adapter.generate_text(
+            prompt=prompt,
+            system_prompt=(
+                "You are a sharp, fair serial-fiction reader critic. "
+                "Score strictly (7 = solid publishable chapter, 8+ = compelling, <=6 = needs revision). "
+                "Respond with valid JSON only."
+            ),
+            model=model_name,
+            max_tokens=1500,
+            temperature=0.2,
+            response_format={"type": "json_object"},
+        )
+        data = _extract_json_object(resp.content)
+
+        def _score(key: str, default: int = 7) -> int:
+            try:
+                return max(1, min(10, int(data.get(key, default))))
+            except (TypeError, ValueError):
+                return default
+
+        return {
+            "score": _score("score", 7),
+            "hook_strength": _score("hook_strength", 7),
+            "pacing": _score("pacing", 7),
+            "emotional_payoff": _score("emotional_payoff", 7),
+            "strengths": [str(s) for s in (data.get("strengths") or [])][:4],
+            "weaknesses": [str(w) for w in (data.get("weaknesses") or [])][:4],
+            "revision_instructions": str(data.get("revision_instructions") or "").strip(),
+            "next_chapter_note": str(data.get("next_chapter_note") or "").strip(),
+        }
+
+
+class EditorRevisionAgent:
+    """Revises a chapter draft to resolve Editor continuity issues and Reader critique."""
+
+    @staticmethod
+    def revise(
+        chapter: Chapter,
+        prose: str,
+        findings: List[ContinuityFinding],
+        reader_critique: Dict[str, Any],
+        steering_note: str = "",
+        adapter: Optional[BaseProviderAdapter] = None,
+        repeated_phrases: Optional[List[str]] = None,
+    ) -> str:
+        project = chapter.project
+        if adapter is None:
+            adapter = ProviderGateway.get_adapter(user=project.owner, project=project)
+
+        model_name = None
+        if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
+            model_name = adapter.config.get_model_for_task("copilot")
+
+        plan = getattr(chapter, "plan", None)
+        target_words = plan.target_words if plan else project.target_words_per_chapter
+        max_tokens = max(2500, BudgetCalculator.estimate_output_tokens(target_words=target_words))
+
+        findings_text = "\n".join(
+            f"- [{f.severity.upper()} / {f.category}] {f.claim} — Fix: {f.suggested_action}"
+            for f in findings[:10]
+        ) or "- No continuity blockers flagged."
+
+        weaknesses_text = "\n".join(
+            f"- {w}" for w in (reader_critique.get("weaknesses") or [])
+        ) or "- Tighten prose and sharpen tension."
+
+        repetition_block = ""
+        if repeated_phrases:
+            rep_lines = "\n".join(f'- "{p}"' for p in repeated_phrases[:6])
+            repetition_block = (
+                "\nRepeated Phrases to Vary / Eliminate:\n"
+                f"{rep_lines}\n"
+            )
+
+        tolerance = getattr(plan, "tolerance_percent", None) or getattr(project, "tolerance_percent", 15)
+        length_directive = compute_word_count_directive(len((prose or "").split()), target_words, tolerance)
+        length_block = f"\nLength Adjustment:\n- {length_directive}\n" if length_directive else ""
+
+        steering_block = (
+            f"\nAuthor Steering Direction (highest priority):\n{steering_note.strip()}\n"
+            if steering_note.strip()
+            else ""
+        )
+        chapter_note_block = (
+            f"\nPinned Author Note for Chapter {chapter.chapter_number}:\n{chapter.author_notes.strip()}\n"
+            if (chapter.author_notes or "").strip()
+            else ""
+        )
+
+        prompt = (
+            f"TASK: EDITOR_REVISE_CHAPTER\n"
+            f"Novel: {project.title} | Chapter {chapter.chapter_number}: {chapter.title or 'Untitled'}\n"
+            f"Target length: ~{target_words} words (keep pacing tight and engaging).\n"
+            f"{steering_block}"
+            f"{chapter_note_block}\n"
+            "Editor Continuity & Quality Findings:\n"
+            f"{findings_text}\n\n"
+            "Reader Critic Weaknesses:\n"
+            f"{weaknesses_text}\n"
+            f"{repetition_block}"
+            f"{length_block}\n"
+            f"Revision Directive:\n{reader_critique.get('revision_instructions') or 'Improve clarity, pacing, voice, and hook.'}\n\n"
+            "Revise the chapter below. Preserve core plot events and strong lines while fixing every listed issue. "
+            "Output ONLY the revised narrative prose (no commentary, no preamble).\n\n"
+            "CURRENT DRAFT:\n"
+            f"{prose}"
+        )
+
+        resp = adapter.generate_text(
+            prompt=prompt,
+            system_prompt=(
+                "You are a senior fiction editor polishing a serialized novel chapter. "
+                "Return only the complete revised chapter prose."
+            ),
+            model=model_name,
+            max_tokens=max_tokens,
+            temperature=0.6,
+        )
+        revised = (resp.content or "").strip()
+        return revised if len(revised.split()) >= 50 else prose
+
+
+class WorldStewardAgent:
+    """Maintains the genre-agnostic Story Ledger and auto-promotes recurring entities into CanonGraph."""
+
+    @classmethod
+    def update_from_chapter(
+        cls,
+        project: Project,
+        chapter: Chapter,
+        prose: str,
+        adapter: Optional[BaseProviderAdapter] = None,
+    ) -> Dict[str, Any]:
+        if adapter is None:
+            adapter = ProviderGateway.get_adapter(user=project.owner, project=project)
+
+        model_name = None
+        if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
+            model_name = adapter.config.get_model_for_task("extraction")
+
+        # Collect names AND Character.aliases for alias-aware fuzzy deduplication
+        existing_chars: List[str] = []
+        for ch_name, ch_aliases in project.characters.values_list("name", "aliases"):
+            existing_chars.append(ch_name)
+            if isinstance(ch_aliases, list):
+                existing_chars.extend(str(a) for a in ch_aliases if a)
+        existing_factions: List[str] = list(project.factions.values_list("name", flat=True))
+        existing_locs: List[str] = list(project.locations.values_list("name", flat=True))
+        current_ledger = project.story_ledger or {}
+
+        prompt = (
+            "TASK: WORLD_STEWARD_UPDATE\n"
+            f"Novel: {project.title} | Genre: {project.genre} | Chapter {chapter.chapter_number}: {chapter.title or 'Untitled'}\n"
+            f"Current Story Ledger: {json.dumps(current_ledger, ensure_ascii=False)}\n"
+            f"Known Characters: {sorted(existing_chars)[:25]}\n"
+            f"Known Factions/Groups: {sorted(existing_factions)[:20]}\n"
+            f"Known Locations: {sorted(existing_locs)[:20]}\n\n"
+            "From the chapter below, update the genre-appropriate Story Ledger and list ONLY brand-new important recurring "
+            "characters, factions/groups, or locations worth tracking in the story graph.\n"
+            "Return ONLY valid JSON:\n"
+            "{\n"
+            '  "ledger": {\n'
+            '    "date": "<in-story date, season, day, or era>",\n'
+            '    "current_arc": "<short arc title>",\n'
+            '    "resources": "<key resources/standing relevant to this genre (e.g. cash, mana, clues, allies)>",\n'
+            '    "stakes": "<active pressure, debt, threat, or countdown>",\n'
+            '    "position": "<protagonist status/rank/power/net worth>",\n'
+            '    "holdings": ["<up to 8 key assets, items, holdings, or controlled groups>"],\n'
+            '    "summary_note": "<1 concise status line>"\n'
+            "  },\n"
+            '  "new_characters": [{"name": "", "role": "ally|antagonist|neutral", "goals": "", "traits": []}],\n'
+            '  "new_factions": [{"name": "", "goals": "", "resources": ""}],\n'
+            '  "new_locations": [{"name": "", "region": "", "description": ""}],\n'
+            '  "relationship_updates": [{"source": "", "target": "", "relationship_type": "", "dynamic_status": "friendly|hostile|tense|neutral|complex", "description": ""}],\n'
+            '  "character_status_updates": [{"name": "", "wounds_status": ""}]\n'
+            "}\n\n"
+            "CHAPTER PROSE:\n"
+            f"{prose[:5000]}"
+        )
+
+        validated, data = _generate_validated_json(
+            adapter=adapter,
+            prompt=prompt,
+            system_prompt=(
+                "You are the Story World Steward tracking timeline, state, and new recurring entities. "
+                "Do not duplicate existing names or aliases. Respond with valid JSON only."
+            ),
+            schema_cls=_WorldStewardSchema,
+            model=model_name,
+            max_tokens=1600,
+            temperature=0.1,
+            retries=1,
+        )
+
+        ledger_in = data.get("ledger")
+        if isinstance(ledger_in, dict) and ledger_in:
+            merged = {
+                "date": str(ledger_in.get("date") or current_ledger.get("date") or "").strip(),
+                "current_arc": str(ledger_in.get("current_arc") or current_ledger.get("current_arc") or "").strip(),
+                "resources": str(
+                    ledger_in.get("resources")
+                    or ledger_in.get("cash")
+                    or current_ledger.get("resources")
+                    or current_ledger.get("cash")
+                    or ""
+                ).strip(),
+                "stakes": str(
+                    ledger_in.get("stakes")
+                    or ledger_in.get("debt_ratio")
+                    or current_ledger.get("stakes")
+                    or current_ledger.get("debt_ratio")
+                    or ""
+                ).strip(),
+                "position": str(
+                    ledger_in.get("position")
+                    or ledger_in.get("net_worth")
+                    or current_ledger.get("position")
+                    or current_ledger.get("net_worth")
+                    or ""
+                ).strip(),
+                "holdings": [str(h)[:80] for h in (ledger_in.get("holdings") or current_ledger.get("holdings") or [])][:10],
+                "summary_note": str(ledger_in.get("summary_note") or "").strip()[:240],
+                "last_chapter": chapter.chapter_number,
+            }
+            project.story_ledger = merged
+            project.save(update_fields=["story_ledger", "updated_at"])
+
+        role_map = {
+            "protagonist": CharacterRole.PROTAGONIST,
+            "antagonist": CharacterRole.ANTAGONIST,
+            "ally": CharacterRole.ALLY,
+            "neutral": CharacterRole.NEUTRAL,
+        }
+        added_chars, added_factions, added_locs = [], [], []
+
+        for c in (data.get("new_characters") or [])[:4]:
+            if not isinstance(c, dict):
+                continue
+            name = str(c.get("name") or "").strip()[:120]
+            if not name or _is_duplicate_entity(name, existing_chars):
+                continue
+            Character.objects.create(
+                project=project,
+                name=name,
+                role=role_map.get(str(c.get("role") or "neutral").lower(), CharacterRole.NEUTRAL),
+                goals=str(c.get("goals") or "")[:400],
+                traits=[str(t)[:40] for t in (c.get("traits") or [])][:4],
+            )
+            existing_chars.append(name)
+            added_chars.append(name)
+
+        for f in (data.get("new_factions") or [])[:3]:
+            if not isinstance(f, dict):
+                continue
+            name = str(f.get("name") or "").strip()[:120]
+            if not name or _is_duplicate_entity(name, existing_factions):
+                continue
+            Faction.objects.create(
+                project=project,
+                name=name,
+                goals=str(f.get("goals") or "")[:400],
+                resources=str(f.get("resources") or "")[:300],
+            )
+            existing_factions.append(name)
+            added_factions.append(name)
+
+        for loc in (data.get("new_locations") or [])[:2]:
+            if not isinstance(loc, dict):
+                continue
+            name = str(loc.get("name") or "").strip()[:120]
+            if not name or _is_duplicate_entity(name, existing_locs):
+                continue
+            Location.objects.create(
+                project=project,
+                name=name,
+                region=str(loc.get("region") or "")[:120],
+                description=str(loc.get("description") or "")[:400],
+            )
+            existing_locs.append(name)
+            added_locs.append(name)
+
+        # #5: Auto-evolve pairwise CharacterRelationship dynamics & character wounds/status
+        valid_statuses = {c[0] for c in CharacterRelationship.DynamicStatus.choices}
+        updated_rels = 0
+        for rel in (data.get("relationship_updates") or [])[:5]:
+            if not isinstance(rel, dict):
+                continue
+            src = find_project_character(project, str(rel.get("source") or "").strip())
+            tgt = find_project_character(project, str(rel.get("target") or "").strip())
+            if not src or not tgt or src.id == tgt.id:
+                continue
+            dyn = str(rel.get("dynamic_status") or "neutral").lower().strip()
+            if dyn not in valid_statuses:
+                dyn = CharacterRelationship.DynamicStatus.NEUTRAL
+            CharacterRelationship.objects.update_or_create(
+                project=project,
+                source_character=src,
+                target_character=tgt,
+                defaults={
+                    "relationship_type": str(rel.get("relationship_type") or "Acquaintance")[:60],
+                    "dynamic_status": dyn,
+                    "description": str(rel.get("description") or "")[:300],
+                },
+            )
+            updated_rels += 1
+
+        updated_statuses = 0
+        for su in (data.get("character_status_updates") or [])[:5]:
+            if not isinstance(su, dict):
+                continue
+            ch_obj = find_project_character(project, str(su.get("name") or "").strip())
+            if not ch_obj:
+                continue
+            wounds = str(su.get("wounds_status") or "").strip()[:240]
+            if wounds:
+                ch_obj.wounds_status = wounds
+                ch_obj.save(update_fields=["wounds_status", "updated_at"])
+                updated_statuses += 1
+
+        return {
+            "ledger": project.story_ledger,
+            "added_characters": added_chars,
+            "added_factions": added_factions,
+            "added_locations": added_locs,
+            "updated_relationships": updated_rels,
+            "updated_statuses": updated_statuses,
+        }
+
+
+class AutonomousNovelRunner:
+    """Orchestrates continuous Architect -> Writer -> Editor -> Reader loops up to auto_run_target_chapter."""
+
+    MAX_LOG_ENTRIES = 120
+
+    @classmethod
+    def touch_heartbeat(cls, project: Project):
+        now = timezone.now()
+        Project.objects.filter(id=project.id).update(auto_run_heartbeat=now)
+        project.auto_run_heartbeat = now
+
+    @classmethod
+    def cleanup_superseded_findings(cls, chapter: Chapter, active_draft_id):
+        """Marks OPEN continuity findings belonging to older drafts of this chapter as SUPERSEDED."""
+        if not active_draft_id:
+            return 0
+        return ContinuityFinding.objects.filter(
+            project_id=chapter.project_id,
+            chapter=chapter,
+            status=FindingStatus.OPEN,
+        ).exclude(draft_id=active_draft_id).update(status=FindingStatus.SUPERSEDED)
+
+    @classmethod
+    def recover_if_stale(cls, project: Project) -> bool:
+        """If DB says RUNNING but no live thread exists in this process, pause cleanly instead of hanging."""
+        if project.auto_run_status != Project.AutoRunStatus.RUNNING:
+            return False
+        if cls._is_thread_alive(project.id):
+            return False
+        project.auto_run_status = Project.AutoRunStatus.PAUSED
+        project.auto_run_stop_requested = True
+        project.save(update_fields=["auto_run_status", "auto_run_stop_requested", "updated_at"])
+        cls.log_event(
+            project,
+            "system",
+            "Server restarted while Auto-Run was active — paused safely. Click Resume Auto-Run to continue.",
+            chapter_number=project.auto_run_current_chapter or None,
+        )
+        return True
+
+    @classmethod
+    def log_event(
+        cls,
+        project: Project,
+        role: str,
+        message: str,
+        chapter_number: Optional[int] = None,
+        detail: str = "",
+    ):
+        """Persists a timestamped thought/activity entry to the indexed AgentLog table."""
+        try:
+            AgentLog.objects.create(
+                project_id=project.id,
+                chapter_number=chapter_number,
+                role=str(role)[:24],
+                message=str(message)[:1000],
+                detail=str(detail)[:2000],
+            )
+            cls.touch_heartbeat(project)
+        except Exception:
+            logger.debug("Failed to persist AgentLog entry", exc_info=True)
+
+    @staticmethod
+    def _should_stop(project_id) -> bool:
+        proj = Project.objects.filter(id=project_id).values(
+            "auto_run_stop_requested", "auto_run_status"
+        ).first()
+        if not proj:
+            return True
+        return bool(proj["auto_run_stop_requested"]) or proj["auto_run_status"] != Project.AutoRunStatus.RUNNING
+
+    @staticmethod
+    def _is_thread_alive(project_id) -> bool:
+        key = str(project_id)
+        with _RUNNER_LOCK:
+            t = _ACTIVE_RUNNERS.get(key)
+            return bool(t and t.is_alive())
+
+    @classmethod
+    def start_background(cls, project: Project, user) -> bool:
+        """Marks project RUNNING and launches a single background worker thread if not already running."""
+        key = str(project.id)
+        with _RUNNER_LOCK:
+            existing = _ACTIVE_RUNNERS.get(key)
+            if existing and existing.is_alive():
+                return False
+
+            project.auto_run_status = Project.AutoRunStatus.RUNNING
+            project.auto_run_stop_requested = False
+            project.auto_run_error = ""
+            project.auto_run_heartbeat = timezone.now()
+            project.save(
+                update_fields=[
+                    "auto_run_status",
+                    "auto_run_stop_requested",
+                    "auto_run_error",
+                    "auto_run_heartbeat",
+                    "updated_at",
+                ]
+            )
+
+            cls.log_event(
+                project,
+                "system",
+                f"Auto-Run started (target: Ch {project.auto_run_target_chapter}, quality gate: {project.auto_run_quality_threshold}/10).",
+            )
+            thread = threading.Thread(
+                target=cls._run_batch_thread,
+                args=(str(project.id), user.pk),
+                name=f"taletomo-autorun-{key[:8]}",
+                daemon=True,
+            )
+            _ACTIVE_RUNNERS[key] = thread
+            thread.start()
+            return True
+
+    @classmethod
+    def request_pause(cls, project: Project):
+        project.auto_run_stop_requested = True
+        project.auto_run_status = Project.AutoRunStatus.PAUSED
+        project.save(update_fields=["auto_run_stop_requested", "auto_run_status", "updated_at"])
+        cls.log_event(project, "system", "Pause requested by author — halting after current step.")
+
+    @classmethod
+    def request_stop(cls, project: Project):
+        project.auto_run_stop_requested = True
+        project.auto_run_status = Project.AutoRunStatus.STOPPED
+        project.save(update_fields=["auto_run_stop_requested", "auto_run_status", "updated_at"])
+        cls.log_event(project, "system", "Stop requested by author — switching to Manual Mode.")
+
+    @classmethod
+    def _run_batch_thread(cls, project_id: str, user_id: int):
+        close_old_connections()
+        try:
+            cls.run_batch(project_id=project_id, user_id=user_id)
+        finally:
+            close_old_connections()
+            with _RUNNER_LOCK:
+                _ACTIVE_RUNNERS.pop(project_id, None)
+
+    @classmethod
+    def _inject_steering_into_plan(cls, chapter: Chapter, steering_note: str):
+        plan = getattr(chapter, "plan", None)
+        if not plan or not steering_note.strip():
+            return
+        marker = f"Author Direction: {steering_note.strip()[:400]}"
+        reqs = list(plan.continuity_requirements or [])
+        if marker not in reqs:
+            reqs = [r for r in reqs if not str(r).startswith("Author Direction:")]
+            reqs.append(marker)
+            plan.continuity_requirements = reqs
+            plan.save(update_fields=["continuity_requirements", "updated_at"])
+
+    @classmethod
+    def _carry_lesson_forward(cls, project: Project, chapter_number: int, lesson: str):
+        if not lesson.strip():
+            return
+        next_ch = Chapter.objects.filter(project=project, chapter_number=chapter_number + 1).first()
+        if not next_ch:
+            return
+        plan = getattr(next_ch, "plan", None)
+        if not plan:
+            return
+        marker = f"Reader Feedback (Ch {chapter_number}): {lesson.strip()[:300]}"
+        reqs = list(plan.continuity_requirements or [])
+        if marker not in reqs:
+            reqs.append(marker)
+            plan.continuity_requirements = reqs
+            plan.save(update_fields=["continuity_requirements", "updated_at"])
+
+    @classmethod
+    def preflight_check(cls, project: Project, user) -> tuple[bool, str]:
+        """Validates provider credentials, budget limits, and target before starting Auto-Run."""
+        if (project.auto_run_target_chapter or 0) < 1:
+            return False, "Target chapter must be at least 1."
+        try:
+            adapter = ProviderGateway.get_adapter(user=user, project=project)
+        except Exception as exc:
+            return False, f"Provider setup error: {exc}"
+        cfg = getattr(adapter, "config", None)
+        if cfg and getattr(cfg, "provider_type", "fake") != "fake":
+            if not cfg.get_api_key():
+                return False, f"Provider '{cfg.name}' is missing an API key. Add it in AI providers."
+            allowed, reason = cfg.check_budget_limits(user=user)
+            if not allowed:
+                return False, f"Budget cap reached: {reason}"
+        return True, ""
+
+    @classmethod
+    def ensure_chapter_title(
+        cls,
+        chapter: Chapter,
+        prose: str,
+        adapter: Optional[BaseProviderAdapter] = None,
+    ) -> str:
+        """Replaces blank or generic 'Chapter N' titles with a concise evocative title."""
+        if not is_generic_chapter_title(chapter.title):
+            return chapter.title
+        project = chapter.project
+        if adapter is None:
+            adapter = ProviderGateway.get_adapter(user=project.owner, project=project)
+        model_name = None
+        if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
+            model_name = adapter.config.get_model_for_task("extraction")
+        resp = adapter.generate_text(
+            prompt=(
+                f"Generate ONE short evocative chapter title (2-6 words, no quotes, no 'Chapter {chapter.chapter_number}:' prefix) "
+                f"for this chapter of '{project.title}':\n\n{(prose or '')[:1600]}"
+            ),
+            system_prompt="Output only the chapter title text.",
+            model=model_name,
+            max_tokens=40,
+            temperature=0.5,
+        )
+        candidate = (resp.content or "").strip().strip('"\'').splitlines()[0].strip()[:180]
+        candidate = re.sub(r"^(?:chapter|ch\.?)\s*\d+\s*[:\-–—]?\s*", "", candidate, flags=re.IGNORECASE).strip()
+        if candidate and not is_generic_chapter_title(candidate):
+            chapter.title = candidate
+            chapter.save(update_fields=["title", "updated_at"])
+        return chapter.title
+
+    @classmethod
+    def maybe_save_backup_snapshot(
+        cls,
+        project: Project,
+        chapter_number: int,
+        interval: int = 25,
+        keep: int = 5,
+    ) -> Optional[str]:
+        """Saves a checksummed JSON backup snapshot every N chapters, keeping the latest `keep` files."""
+        if chapter_number <= 0 or chapter_number % interval != 0:
+            return None
+        from pathlib import Path
+        from django.conf import settings
+        from taletomo.exporting.services import ExportService
+
+        backup_dir = Path(settings.BASE_DIR) / "storage" / "backups" / str(project.id)
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        ts = timezone.now().strftime("%Y%m%d_%H%M%S")
+        out_path = backup_dir / f"backup_ch{chapter_number:04d}_{ts}.json"
+        payload = ExportService.export_json_backup(project)
+        out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        snapshots = sorted(backup_dir.glob("backup_ch*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in snapshots[keep:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+
+        cls.log_event(
+            project,
+            "system",
+            f"Saved automatic JSON backup snapshot at Chapter {chapter_number}.",
+            chapter_number=chapter_number,
+            detail=out_path.name,
+        )
+        return str(out_path)
+
+    @classmethod
+    def maybe_update_arc_summary(
+        cls,
+        project: Project,
+        chapter_number: int,
+        adapter: Optional[BaseProviderAdapter] = None,
+        interval: int = 25,
+    ) -> Optional[str]:
+        """Rolls up every N chapters into a compact Arc Summary for 800-chapter long-horizon coherence."""
+        if chapter_number <= 0 or chapter_number % interval != 0:
+            return None
+        start_ch = max(1, chapter_number - interval + 1)
+        chapters = list(
+            Chapter.objects.filter(
+                project=project,
+                chapter_number__gte=start_ch,
+                chapter_number__lte=chapter_number,
+            )
+            .order_by("chapter_number")
+            .values("chapter_number", "title", "current_summary")
+        )
+        if not chapters:
+            return None
+        digest = "\n".join(
+            f"- Ch {c['chapter_number']} ({c['title'] or 'Untitled'}): {(c['current_summary'] or '')[:180]}"
+            for c in chapters
+        )
+        if adapter is None:
+            adapter = ProviderGateway.get_adapter(user=project.owner, project=project)
+        model_name = None
+        if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
+            model_name = adapter.config.get_model_for_task("extraction")
+        resp = adapter.generate_text(
+            prompt=(
+                f"Summarize Chapters {start_ch}–{chapter_number} of '{project.title}' in 3–5 concise sentences "
+                "capturing key wins, losses, irreversible twists, and unresolved promises:\n\n"
+                f"{digest}"
+            ),
+            system_prompt="You are a concise story archivist. Output only the summary paragraph.",
+            model=model_name,
+            max_tokens=400,
+            temperature=0.2,
+        )
+        summary = (resp.content or "").strip()
+        if not summary:
+            return None
+        ledger = dict(project.story_ledger or {})
+        arc_summaries = list(ledger.get("arc_summaries") or [])
+        arc_summaries.append({"range": f"Ch {start_ch}-{chapter_number}", "summary": summary[:600]})
+        ledger["arc_summaries"] = arc_summaries[-12:]
+        project.story_ledger = ledger
+        project.save(update_fields=["story_ledger", "updated_at"])
+        cls.log_event(
+            project,
+            "system",
+            f"Saved long-horizon Arc Summary for Ch {start_ch}–{chapter_number}.",
+            chapter_number=chapter_number,
+            detail=summary[:300],
+        )
+        return summary
+
+    @classmethod
+    def _recent_chapter_texts(cls, project: Project, chapter_number: int, limit: int = 5) -> List[str]:
+        prev_ids = list(
+            Chapter.objects.filter(
+                project=project,
+                chapter_number__lt=chapter_number,
+                active_draft_id__isnull=False,
+            )
+            .order_by("-chapter_number")[:limit]
+            .values_list("active_draft_id", flat=True)
+        )
+        if not prev_ids:
+            return []
+        return list(
+            DraftArtifact.objects.filter(id__in=prev_ids).values_list("prose_content", flat=True)
+        )
+
+    @classmethod
+    def run_chapter_cycle(
+        cls,
+        project: Project,
+        chapter: Chapter,
+        user,
+        adapter: Optional[BaseProviderAdapter] = None,
+    ) -> Dict[str, Any]:
+        """Executes one complete Writer -> Editor -> Reader (-> Revise) cycle on a single chapter."""
+        project.refresh_from_db()
+        if adapter is None:
+            adapter = ProviderGateway.get_adapter(user=user, project=project)
+
+        AutoPilotService.ensure_chapter_contract(chapter)
+        # 0. ARCHITECT AGENT: replace generic placeholder plans with concrete escalating beats
+        if ArchitectPlannerAgent.needs_planning(chapter):
+            cls.log_event(
+                project,
+                "architect",
+                f"Designing chapter contract & scene beats for Chapter {chapter.chapter_number}...",
+                chapter_number=chapter.chapter_number,
+            )
+            try:
+                planned = ArchitectPlannerAgent.plan_chapter(
+                    chapter=chapter,
+                    steering_note=project.auto_run_steering_note,
+                    adapter=adapter,
+                )
+                chapter.refresh_from_db()
+                cls.log_event(
+                    project,
+                    "architect",
+                    f"Planned Chapter {chapter.chapter_number}: “{chapter.title or 'Untitled'}” ({planned.scenes.count()} scenes).",
+                    chapter_number=chapter.chapter_number,
+                    detail=" | ".join((planned.objectives or [])[:3]),
+                )
+            except Exception as exc:
+                logger.warning("Architect planning failed for ch %s: %s", chapter.chapter_number, exc)
+                cls.log_event(
+                    project,
+                    "architect",
+                    f"Planning fallback used for Chapter {chapter.chapter_number}: {exc}",
+                    chapter_number=chapter.chapter_number,
+                )
+        cls._inject_steering_into_plan(chapter, project.auto_run_steering_note)
+
+        # 1. WRITER AGENT: draft chapter via GenerationPipeline
+        project.auto_run_current_chapter = chapter.chapter_number
+        project.auto_run_last_feedback = {
+            **(project.auto_run_last_feedback or {}),
+            "chapter_number": chapter.chapter_number,
+            "stage": "writing",
+            "updated_at": timezone.now().isoformat(),
+        }
+        project.save(update_fields=["auto_run_current_chapter", "auto_run_last_feedback", "updated_at"])
+        cls.log_event(
+            project,
+            "writer",
+            f"Drafting Chapter {chapter.chapter_number}: {chapter.title or 'Untitled'}...",
+            chapter_number=chapter.chapter_number,
+            detail=f"Steering: {project.auto_run_steering_note[:240]}" if project.auto_run_steering_note else "",
+        )
+
+        job = GenerationJob.objects.create(
+            project=project,
+            user=user,
+            job_type="chapter_draft",
+            idempotency_key=f"autorun-{chapter.id}-{uuid.uuid4().hex[:8]}",
+            target_chapter_id=chapter.id,
+            stage=f"Auto-Run drafting Chapter {chapter.chapter_number}",
+        )
+        draft = GenerationPipeline.execute_chapter_generation(
+            job=job,
+            worker_id=f"autorun-{str(project.id)[:8]}",
+            custom_adapter=adapter,
+        )
+        if not draft or not draft.prose_content.strip():
+            raise RuntimeError(f"Writer agent produced an empty draft for Chapter {chapter.chapter_number}.")
+        cls.log_event(
+            project,
+            "writer",
+            f"Finished draft v{draft.version_number} ({draft.word_count} words) using {draft.model_name or 'default model'}.",
+            chapter_number=chapter.chapter_number,
+        )
+        if is_generic_chapter_title(chapter.title):
+            try:
+                new_title = cls.ensure_chapter_title(chapter, draft.prose_content, adapter=adapter)
+                if not is_generic_chapter_title(new_title):
+                    cls.log_event(
+                        project,
+                        "architect",
+                        f"Titled Chapter {chapter.chapter_number}: “{new_title}”.",
+                        chapter_number=chapter.chapter_number,
+                    )
+            except Exception as exc:
+                logger.warning("Auto-titling failed for ch %s: %s", chapter.chapter_number, exc)
+
+        # 2. EDITOR & READER LOOP (with self-improvement revisions)
+        revisions_done = 0
+        max_revs = int(project.auto_run_max_revisions or 0)
+        unlimited_revs = max_revs == 0
+        threshold = int(project.auto_run_quality_threshold or 7)
+        critique: Dict[str, Any] = {}
+        blockers_count = 0
+        warnings_count = 0
+
+        attempt = 0
+        while True:
+            if cls._should_stop(project.id):
+                break
+
+            open_findings = list(
+                ContinuityFinding.objects.filter(
+                    project=project,
+                    chapter=chapter,
+                    draft_id=draft.id,
+                    status=FindingStatus.OPEN,
+                )
+            )
+            blockers_count = sum(1 for f in open_findings if f.severity == FindingSeverity.BLOCKER)
+            warnings_count = sum(1 for f in open_findings if f.severity == FindingSeverity.WARNING)
+            recent_texts = cls._recent_chapter_texts(project, chapter.chapter_number, limit=5)
+            repeated_phrases = detect_repeated_phrases(draft.prose_content, recent_texts)
+            voice_warnings = audit_voice_and_pov_drift(draft.prose_content, pov=project.pov, tense=project.tense)
+            rep_note = f" | Repeated phrases: {', '.join(repeated_phrases[:4])}" if repeated_phrases else ""
+            voice_note = f" | Voice/POV: {'; '.join(voice_warnings)}" if voice_warnings else ""
+            cls.log_event(
+                project,
+                "editor",
+                f"Continuity audit (pass {attempt + 1}): {blockers_count} blocker(s), {warnings_count} warning(s){f', {len(repeated_phrases)} repeated phrase(s)' if repeated_phrases else ''}{f', {len(voice_warnings)} voice flag(s)' if voice_warnings else ''}.",
+                chapter_number=chapter.chapter_number,
+                detail=(" | ".join(f.claim[:120] for f in open_findings[:3]) + rep_note + voice_note).strip(" |"),
+            )
+
+            project.auto_run_last_feedback = {
+                "chapter_number": chapter.chapter_number,
+                "stage": "reading",
+                "revision": attempt,
+                "word_count": draft.word_count,
+                "blockers": blockers_count,
+                "warnings": warnings_count,
+                "updated_at": timezone.now().isoformat(),
+            }
+            project.save(update_fields=["auto_run_last_feedback", "updated_at"])
+
+            critique = ReaderCriticAgent.review(
+                chapter=chapter,
+                prose=draft.prose_content,
+                steering_note=project.auto_run_steering_note,
+                adapter=adapter,
+            )
+            weak_summary = "; ".join(critique.get("weaknesses") or [])
+            cls.log_event(
+                project,
+                "reader",
+                f"Score {critique['score']}/10 (hook {critique.get('hook_strength', '-')}, pacing {critique.get('pacing', '-')}, payoff {critique.get('emotional_payoff', '-')}).",
+                chapter_number=chapter.chapter_number,
+                detail=(
+                    f"Weaknesses: {weak_summary}" if weak_summary else "Looks strong!"
+                ) + (f"\nNext-ch lesson: {critique.get('next_chapter_note')}" if critique.get("next_chapter_note") else ""),
+            )
+
+            needs_revision = (critique["score"] < threshold) or (blockers_count > 0)
+            limit_reached = (not unlimited_revs) and (attempt >= max_revs)
+            if not needs_revision or limit_reached or cls._should_stop(project.id):
+                break
+
+            rev_label = f"{attempt + 1}/∞" if unlimited_revs else f"{attempt + 1}/{max_revs}"
+            cls.log_event(
+                project,
+                "editor",
+                f"Revising Chapter {chapter.chapter_number} (rev {rev_label}) to pass gate {threshold}/10 & 0 blockers.",
+                chapter_number=chapter.chapter_number,
+                detail=critique.get("revision_instructions", ""),
+            )
+
+            project.auto_run_last_feedback = {
+                "chapter_number": chapter.chapter_number,
+                "stage": "revising",
+                "revision": attempt + 1,
+                "score": critique["score"],
+                "blockers": blockers_count,
+                "warnings": warnings_count,
+                "weaknesses": critique.get("weaknesses", []),
+                "updated_at": timezone.now().isoformat(),
+            }
+            project.save(update_fields=["auto_run_last_feedback", "updated_at"])
+
+            revised_prose = EditorRevisionAgent.revise(
+                chapter=chapter,
+                prose=draft.prose_content,
+                findings=open_findings,
+                reader_critique=critique,
+                steering_note=project.auto_run_steering_note,
+                adapter=adapter,
+                repeated_phrases=repeated_phrases,
+            )
+            if revised_prose.strip() and revised_prose.strip() != draft.prose_content.strip():
+                max_v = DraftArtifact.objects.filter(chapter=chapter).aggregate(
+                    max_v=models.Max("version_number")
+                )["max_v"] or 0
+                draft = DraftArtifact.objects.create(
+                    chapter=chapter,
+                    version_number=max_v + 1,
+                    prose_content=revised_prose,
+                    word_count=len(revised_prose.split()),
+                    model_name=draft.model_name,
+                    prompt_version=f"autorun-rev-{attempt + 1}",
+                    parent_draft=draft,
+                    status=DraftStatus.UNDER_REVIEW,
+                )
+                chapter.active_draft_id = draft.id
+                chapter.current_word_count = draft.word_count
+                chapter.save(update_fields=["active_draft_id", "current_word_count", "updated_at"])
+                cls.cleanup_superseded_findings(chapter, draft.id)
+                ContinuityChecker.check_and_persist(
+                    chapter=chapter,
+                    prose=revised_prose,
+                    draft_id=str(draft.id),
+                    adapter=adapter,
+                )
+                revisions_done += 1
+            attempt += 1
+
+        # Save final summary feedback for this chapter
+        feedback = {
+            "chapter_number": chapter.chapter_number,
+            "chapter_title": chapter.title or f"Chapter {chapter.chapter_number}",
+            "stage": "completed",
+            "word_count": draft.word_count,
+            "revisions": revisions_done,
+            "score": critique.get("score"),
+            "hook_strength": critique.get("hook_strength"),
+            "pacing": critique.get("pacing"),
+            "emotional_payoff": critique.get("emotional_payoff"),
+            "blockers": blockers_count,
+            "warnings": warnings_count,
+            "strengths": critique.get("strengths", []),
+            "weaknesses": critique.get("weaknesses", []),
+            "next_chapter_note": critique.get("next_chapter_note", ""),
+            "updated_at": timezone.now().isoformat(),
+        }
+        project.auto_run_last_feedback = feedback
+        project.save(update_fields=["auto_run_last_feedback", "updated_at"])
+
+        # Log any remaining blocker clearly, then keep running instead of auto-pausing
+        if blockers_count > 0:
+            cls.log_event(
+                project,
+                "system",
+                f"Ch {chapter.chapter_number} hit revision limit with {blockers_count} blocker(s) still open — continuing without pause.",
+                chapter_number=chapter.chapter_number,
+                detail="You can use Revise Earlier Chapter later if you want to polish it.",
+            )
+
+        # Commit canon, update Story Ledger / entities & carry forward reader feedback unless stopped
+        if not cls._should_stop(project.id):
+            chapter.active_draft_id = draft.id
+            chapter.save(update_fields=["active_draft_id", "updated_at"])
+            cls.cleanup_superseded_findings(chapter, draft.id)
+            AutoPilotService.auto_advance_chapter(project, chapter, user)
+            cls._carry_lesson_forward(project, chapter.chapter_number, critique.get("next_chapter_note", ""))
+            try:
+                cls.maybe_update_arc_summary(project=project, chapter_number=chapter.chapter_number, adapter=adapter)
+            except Exception as exc:
+                logger.warning("Arc summary rollup failed at ch %s: %s", chapter.chapter_number, exc)
+            try:
+                cls.maybe_save_backup_snapshot(project=project, chapter_number=chapter.chapter_number)
+            except Exception as exc:
+                logger.warning("Backup snapshot failed at ch %s: %s", chapter.chapter_number, exc)
+            try:
+                steward_res = WorldStewardAgent.update_from_chapter(
+                    project=project, chapter=chapter, prose=draft.prose_content, adapter=adapter
+                )
+                added = (
+                    len(steward_res["added_characters"])
+                    + len(steward_res["added_factions"])
+                    + len(steward_res["added_locations"])
+                )
+                ledger_note = (steward_res.get("ledger") or {}).get("date") or ""
+                extra_bits = []
+                if steward_res["added_characters"]:
+                    extra_bits.append("Chars: " + ", ".join(steward_res["added_characters"]))
+                if steward_res["added_factions"]:
+                    extra_bits.append("Factions: " + ", ".join(steward_res["added_factions"]))
+                if steward_res["added_locations"]:
+                    extra_bits.append("Locations: " + ", ".join(steward_res["added_locations"]))
+                cls.log_event(
+                    project,
+                    "system",
+                    f"Committed Ch {chapter.chapter_number} · Ledger {ledger_note or 'updated'} · {added} new canon entities promoted.",
+                    chapter_number=chapter.chapter_number,
+                    detail=" | ".join(extra_bits),
+                )
+            except Exception as exc:
+                logger.warning("WorldSteward update failed on ch %s: %s", chapter.chapter_number, exc)
+                cls.log_event(
+                    project,
+                    "system",
+                    f"Committed Chapter {chapter.chapter_number} ({draft.word_count} words, Reader {critique.get('score', '-')}/10, {revisions_done} rev).",
+                    chapter_number=chapter.chapter_number,
+                )
+
+        return feedback
+
+    @classmethod
+    def revise_existing_chapter(
+        cls,
+        project: Project,
+        chapter_number: int,
+        instruction: str,
+        user,
+        adapter: Optional[BaseProviderAdapter] = None,
+    ) -> Dict[str, Any]:
+        """Retroactively revises an earlier chapter into a new DraftArtifact version without losing history."""
+        chapter = Chapter.objects.filter(project=project, chapter_number=chapter_number).first()
+        if not chapter:
+            raise ValueError(f"Chapter {chapter_number} does not exist.")
+
+        draft = None
+        if chapter.active_draft_id:
+            draft = DraftArtifact.objects.filter(id=chapter.active_draft_id, chapter=chapter).first()
+        if not draft:
+            draft = DraftArtifact.objects.filter(chapter=chapter).order_by("-version_number").first()
+        if not draft or not draft.prose_content.strip():
+            raise ValueError(f"Chapter {chapter_number} has no draft to revise yet.")
+
+        if adapter is None:
+            adapter = ProviderGateway.get_adapter(user=user, project=project)
+
+        clean_instruction = (instruction or "").strip()
+        cls.log_event(
+            project,
+            "author",
+            f"Requested retroactive revision on Chapter {chapter_number}: {clean_instruction or 'Polish and improve quality.'}",
+            chapter_number=chapter_number,
+        )
+
+        # Gather existing open continuity findings on the current draft
+        open_findings = list(
+            ContinuityFinding.objects.filter(
+                project=project,
+                chapter=chapter,
+                draft_id=draft.id,
+                status=FindingStatus.OPEN,
+            )
+        )
+
+        # Pre-revision Reader critique tailored to the author's instruction
+        combined_steering = (
+            f"{project.auto_run_steering_note}\n- [Retroactive Revision Request for Ch {chapter_number}]: {clean_instruction}"
+            if clean_instruction
+            else project.auto_run_steering_note
+        ).strip()
+        pre_critique = ReaderCriticAgent.review(
+            chapter=chapter,
+            prose=draft.prose_content,
+            steering_note=combined_steering,
+            adapter=adapter,
+        )
+        if clean_instruction:
+            pre_critique["revision_instructions"] = clean_instruction
+
+        cls.log_event(
+            project,
+            "editor",
+            f"Revising Chapter {chapter_number} from v{draft.version_number} ({draft.word_count} words)...",
+            chapter_number=chapter_number,
+            detail=clean_instruction or pre_critique.get("revision_instructions", ""),
+        )
+
+        revised_prose = EditorRevisionAgent.revise(
+            chapter=chapter,
+            prose=draft.prose_content,
+            findings=open_findings,
+            reader_critique=pre_critique,
+            steering_note=combined_steering,
+            adapter=adapter,
+        )
+
+        if not revised_prose.strip() or revised_prose.strip() == draft.prose_content.strip():
+            cls.log_event(
+                project,
+                "editor",
+                f"No material change produced for Chapter {chapter_number}. Kept v{draft.version_number}.",
+                chapter_number=chapter_number,
+            )
+            return {
+                "chapter_number": chapter_number,
+                "version_number": draft.version_number,
+                "word_count": draft.word_count,
+                "score": pre_critique.get("score"),
+                "previous_draft_id": str(draft.id),
+                "new_draft_id": str(draft.id),
+                "changed": False,
+            }
+
+        max_v = DraftArtifact.objects.filter(chapter=chapter).aggregate(
+            max_v=models.Max("version_number")
+        )["max_v"] or 0
+        new_draft = DraftArtifact.objects.create(
+            chapter=chapter,
+            version_number=max_v + 1,
+            prose_content=revised_prose,
+            word_count=len(revised_prose.split()),
+            model_name=draft.model_name,
+            prompt_version="retro-rev",
+            parent_draft=draft,
+            status=DraftStatus.UNDER_REVIEW,
+        )
+        chapter.active_draft_id = new_draft.id
+        chapter.current_word_count = new_draft.word_count
+        if chapter.status == Chapter.Status.LOCKED:
+            chapter.status = Chapter.Status.REVIEW
+        chapter.save(update_fields=["active_draft_id", "current_word_count", "status", "updated_at"])
+        cls.cleanup_superseded_findings(chapter, new_draft.id)
+
+        # Re-audit continuity and re-score with Reader Critic
+        ContinuityChecker.check_and_persist(
+            chapter=chapter,
+            prose=revised_prose,
+            draft_id=str(new_draft.id),
+            adapter=adapter,
+        )
+        post_findings = list(
+            ContinuityFinding.objects.filter(
+                project=project,
+                chapter=chapter,
+                draft_id=new_draft.id,
+                status=FindingStatus.OPEN,
+            )
+        )
+        blockers_count = sum(1 for f in post_findings if f.severity == FindingSeverity.BLOCKER)
+        warnings_count = sum(1 for f in post_findings if f.severity == FindingSeverity.WARNING)
+
+        post_critique = ReaderCriticAgent.review(
+            chapter=chapter,
+            prose=revised_prose,
+            steering_note=combined_steering,
+            adapter=adapter,
+        )
+
+        cls.log_event(
+            project,
+            "editor",
+            f"Saved Chapter {chapter_number} v{new_draft.version_number} ({new_draft.word_count} words) · {blockers_count} blocker(s), {warnings_count} warning(s).",
+            chapter_number=chapter_number,
+            detail="Previous version preserved in Versions/Compare.",
+        )
+        cls.log_event(
+            project,
+            "reader",
+            f"Re-scored Chapter {chapter_number} v{new_draft.version_number}: {post_critique.get('score', '-')}/10 (was {pre_critique.get('score', '-')}/10).",
+            chapter_number=chapter_number,
+            detail=post_critique.get("next_chapter_note", ""),
+        )
+
+        return {
+            "chapter_number": chapter_number,
+            "version_number": new_draft.version_number,
+            "word_count": new_draft.word_count,
+            "previous_score": pre_critique.get("score"),
+            "score": post_critique.get("score"),
+            "blockers": blockers_count,
+            "warnings": warnings_count,
+            "previous_draft_id": str(draft.id),
+            "new_draft_id": str(new_draft.id),
+            "changed": True,
+        }
+
+    @classmethod
+    def run_batch(cls, project_id: str, user_id: int):
+        """Continuously writes, critiques, revises, and commits chapters up to auto_run_target_chapter."""
+        user = User.objects.get(pk=user_id)
+        project = Project.objects.get(id=project_id)
+        target = min(int(project.auto_run_target_chapter or project.target_chapters), 4000)
+        pause_every = int(project.auto_run_pause_every or 0)
+        completed_this_run = 0
+        consecutive_errors = 0
+
+        # Expand project target_chapters if user asked to auto-run past current target
+        if target > project.target_chapters:
+            project.target_chapters = target
+            project.save(update_fields=["target_chapters", "updated_at"])
+
+        while True:
+            project.refresh_from_db()
+            if cls._should_stop(project.id):
+                logger.info("Auto-run halted by stop/pause request for project %s", project.id)
+                return
+
+            # #7: Enforce optional per-project token & cost stop limits
+            token_cap = int(project.auto_run_token_limit or 0)
+            cost_cap = project.auto_run_cost_limit_usd or 0
+            if token_cap > 0 or cost_cap > 0:
+                from django.db.models import Sum
+                agg = GenerationJob.objects.filter(project=project).aggregate(
+                    tot_tok=Sum("confirmed_tokens"), tot_cost=Sum("confirmed_cost")
+                )
+                used_tokens = int(agg["tot_tok"] or 0)
+                used_cost = agg["tot_cost"] or 0
+                if token_cap > 0 and used_tokens >= token_cap:
+                    project.auto_run_status = Project.AutoRunStatus.PAUSED
+                    project.auto_run_stop_requested = True
+                    project.auto_run_error = f"Reached token limit ({used_tokens:,} / {token_cap:,} tokens)."
+                    project.save(update_fields=["auto_run_status", "auto_run_stop_requested", "auto_run_error", "updated_at"])
+                    cls.log_event(project, "system", project.auto_run_error)
+                    return
+                if cost_cap > 0 and used_cost >= cost_cap:
+                    project.auto_run_status = Project.AutoRunStatus.PAUSED
+                    project.auto_run_stop_requested = True
+                    project.auto_run_error = f"Reached cost limit (${used_cost:.2f} / ${cost_cap:.2f})."
+                    project.save(update_fields=["auto_run_status", "auto_run_stop_requested", "auto_run_error", "updated_at"])
+                    cls.log_event(project, "system", project.auto_run_error)
+                    return
+
+            # Find next chapter that is not yet locked/approved
+            next_ch = (
+                Chapter.objects.filter(
+                    project=project,
+                    chapter_number__lte=target,
+                )
+                .exclude(status__in=[Chapter.Status.LOCKED, Chapter.Status.APPROVED])
+                .order_by("chapter_number")
+                .first()
+            )
+            if not next_ch:
+                # Ensure horizon exists up to target before declaring complete
+                highest = (
+                    Chapter.objects.filter(project=project)
+                    .aggregate(mx=models.Max("chapter_number"))["mx"]
+                    or 0
+                )
+                if highest < target:
+                    PlanningService.ensure_rolling_horizon(
+                        project, horizon_size=min(target, highest + 5)
+                    )
+                    continue
+
+                project.auto_run_status = Project.AutoRunStatus.COMPLETED
+                project.auto_run_stop_requested = False
+                project.save(
+                    update_fields=["auto_run_status", "auto_run_stop_requested", "updated_at"]
+                )
+                logger.info("Auto-run completed up to chapter %d for project %s", target, project.id)
+                return
+
+            try:
+                cls.run_chapter_cycle(project=project, chapter=next_ch, user=user)
+                consecutive_errors = 0
+                completed_this_run += 1
+            except Exception as exc:
+                consecutive_errors += 1
+                logger.exception(
+                    "Auto-run failed on project %s chapter %d (streak=%d)",
+                    project.id,
+                    next_ch.chapter_number,
+                    consecutive_errors,
+                )
+                project.refresh_from_db()
+                project.auto_run_error = f"Chapter {next_ch.chapter_number}: {exc}"
+                cls.log_event(
+                    project,
+                    "system",
+                    f"Error on Chapter {next_ch.chapter_number} (streak {consecutive_errors}/2): {exc}",
+                    chapter_number=next_ch.chapter_number,
+                )
+                if consecutive_errors >= 2:
+                    project.auto_run_status = Project.AutoRunStatus.ERROR
+                    project.auto_run_stop_requested = True
+                    project.save(
+                        update_fields=[
+                            "auto_run_error",
+                            "auto_run_status",
+                            "auto_run_stop_requested",
+                            "updated_at",
+                        ]
+                    )
+                    return
+                project.save(update_fields=["auto_run_error", "updated_at"])
+
+            # Respect "pause every N chapters" review checkpoint
+            if pause_every > 0 and completed_this_run >= pause_every:
+                project.refresh_from_db()
+                project.auto_run_status = Project.AutoRunStatus.PAUSED
+                project.auto_run_stop_requested = True
+                project.save(
+                    update_fields=["auto_run_status", "auto_run_stop_requested", "updated_at"]
+                )
+                return

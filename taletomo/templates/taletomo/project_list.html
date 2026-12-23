@@ -9,7 +9,14 @@
     <h1>My novels</h1>
     <p>Your worlds, outlines, and drafts—kept together as each story grows.</p>
   </div>
-  <a href="{% url 'taletomo:project_new' %}" class="btn btn-primary btn-cta">New novel <span class="btn-cta-chip" aria-hidden="true">→</span></a>
+  <div style="display:flex;gap:8px;align-items:center;">
+    {% if show_archived %}
+      <a href="{% url 'taletomo:project_list' %}" class="btn btn-secondary btn-sm">Active library</a>
+    {% elif archived_count %}
+      <a href="?archived=1" class="btn btn-outline btn-sm">Archived ({{ archived_count }})</a>
+    {% endif %}
+    <a href="{% url 'taletomo:project_new' %}" class="btn btn-primary btn-cta">New novel <span class="btn-cta-chip" aria-hidden="true">→</span></a>
+  </div>
 </section>
 
 <details class="restore-panel">
@@ -41,9 +48,9 @@
             <div><dt>Canon revision</dt><dd>{{ p.active_branch_head }}</dd></div>
           </dl>
           <div class="library-card-actions">
-            <a href="{% url 'taletomo:project_read' p.id %}" class="btn btn-primary btn-sm">📖 Read</a>
-            <a href="{% url 'taletomo:project_overview' p.id %}" class="btn btn-secondary btn-sm">Details</a>
-            <a href="{% url 'taletomo:project_outline' p.id %}" class="btn btn-secondary btn-sm btn-cta">Outline <span class="btn-cta-chip" aria-hidden="true">→</span></a>
+            <a href="{% url 'taletomo:project_read' p.id %}" class="btn btn-primary btn-sm">{% if p.last_read_chapter_number %}Continue Ch {{ p.last_read_chapter_number }}{% else %}Read{% endif %}</a>
+            <a href="{% url 'taletomo:project_overview' p.id %}" class="btn btn-secondary btn-sm">Overview</a>
+            <a href="{% url 'taletomo:project_outline' p.id %}" class="btn btn-outline btn-sm">Outline</a>
           </div>
         </div>
       </article>

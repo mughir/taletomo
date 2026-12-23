@@ -21,6 +21,8 @@
     <div id="step-pill-5" class="badge badge-subtle" style="padding: 6px 12px;">5. Spine &amp; Initialize</div>
   </div>
 
+  <div id="wizard-error-banner" class="message message-error" role="alert" style="display:none;margin-bottom:14px;"></div>
+
   <form id="wizard-form" method="post" action="{% url 'taletomo:project_wizard' %}">
     {% csrf_token %}
     <input type="hidden" name="wizard_payload" id="wizard_payload">
@@ -216,6 +218,9 @@ async function fetchAI(action, event) {
     factions: factionsData
   };
 
+  const errBanner = document.getElementById('wizard-error-banner');
+  if (errBanner) { errBanner.style.display = 'none'; errBanner.textContent = ''; }
+
   try {
     const res = await fetch("{% url 'taletomo:project_wizard_api' %}", {
       method: "POST",
@@ -226,11 +231,17 @@ async function fetchAI(action, event) {
       body: JSON.stringify(payload)
     });
     const result = await res.json();
-    if (result.status === 'ok') {
+    if (res.ok && result.status === 'ok') {
       applyAIData(action, result.data);
+    } else if (errBanner) {
+      errBanner.textContent = result.message || 'AI proposal request failed. Please verify your provider and try again.';
+      errBanner.style.display = 'block';
     }
   } catch (e) {
-    console.error("AI Wizard request failed", e);
+    if (errBanner) {
+      errBanner.textContent = 'Network error calling AI wizard: ' + e;
+      errBanner.style.display = 'block';
+    }
   } finally {
     if (triggerBtn) {
       triggerBtn.disabled = false;
@@ -258,18 +269,22 @@ function applyAIData(action, data) {
   }
 }
 
+function escapeWizardHtml(str) {
+  return String(str || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
 function renderFactions() {
   const cont = document.getElementById('factions-container');
   cont.innerHTML = '';
-  factionsData.forEach((f, idx) => {
+  factionsData.forEach((f) => {
     const card = document.createElement('div');
     card.className = 'item-card';
     card.innerHTML = `
       <div class="item-card-head">
-        <strong>${f.name}</strong>
+        <strong>${escapeWizardHtml(f.name)}</strong>
       </div>
-      <p class="is-muted cell-note"><strong>Goal:</strong> ${f.goals}</p>
-      <p class="is-muted cell-note"><strong>Resources:</strong> ${f.resources}</p>
+      <p class="is-muted cell-note"><strong>Goal:</strong> ${escapeWizardHtml(f.goals)}</p>
+      <p class="is-muted cell-note"><strong>Resources:</strong> ${escapeWizardHtml(f.resources)}</p>
     `;
     cont.appendChild(card);
   });
@@ -278,16 +293,16 @@ function renderFactions() {
 function renderCharacters() {
   const cont = document.getElementById('characters-container');
   cont.innerHTML = '';
-  charactersData.forEach((c, idx) => {
+  charactersData.forEach((c) => {
     const card = document.createElement('div');
     card.className = 'item-card';
     card.innerHTML = `
       <div class="item-card-head">
-        <strong>${c.name} (${c.role})</strong>
-        <span class="meta-pill">${c.archetype || 'Archetype'}</span>
+        <strong>${escapeWizardHtml(c.name)} (${escapeWizardHtml(c.role)})</strong>
+        <span class="meta-pill">${escapeWizardHtml(c.archetype || 'Archetype')}</span>
       </div>
-      <p class="is-muted cell-note"><strong>Goals:</strong> ${c.goals}</p>
-      <p class="is-muted cell-note"><strong>Flaw:</strong> ${c.psych_flaw || 'None'}</p>
+      <p class="is-muted cell-note"><strong>Goals:</strong> ${escapeWizardHtml(c.goals)}</p>
+      <p class="is-muted cell-note"><strong>Flaw:</strong> ${escapeWizardHtml(c.psych_flaw || 'None')}</p>
     `;
     cont.appendChild(card);
   });

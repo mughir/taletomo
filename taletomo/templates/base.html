@@ -9,56 +9,132 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,300..700;1,9..144,300..700&family=Outfit:wght@300..800&display=swap">
-  <link rel="stylesheet" href="{% static 'css/styles.css' %}?v=studio-20260925">
+  <link rel="stylesheet" href="{% static 'css/styles.css' %}?v=studio-20261223i">
   <script>document.documentElement.classList.add('js');</script>
   {% block extra_head %}{% endblock %}
 </head>
-<body class="{% if user.is_authenticated %}is-authenticated{% else %}is-public{% endif %}">
+<body class="{% if user.is_authenticated %}is-authenticated app-shell-body{% else %}is-public{% endif %}">
   <a href="#main-content" class="skip-link">Skip to main content</a>
 
-  <header class="site-header" role="banner">
-    <nav class="navbar" aria-label="Main navigation">
-      <a href="{% if user.is_authenticated %}{% url 'taletomo:home' %}{% else %}{% url 'login' %}{% endif %}" class="navbar-brand" aria-label="TaleTomo writing studio">
-        <span class="brand-mark" aria-hidden="true">T</span>
-        <span class="brand-lockup">
-          <strong>{{ app_name }}</strong>
-          <small>THE LONG-FORM WRITING STUDIO</small>
-        </span>
-      </a>
-
-      {% if user.is_authenticated %}
-        <ul class="nav-links" aria-label="Workspace">
-          <li><a class="nav-item{% if request.resolver_match.url_name == 'home' %} is-current{% endif %}" href="{% url 'taletomo:home' %}"{% if request.resolver_match.url_name == 'home' %} aria-current="page"{% endif %}>Writing desk</a></li>
-          <li><a class="nav-item{% if request.resolver_match.url_name == 'project_list' or request.resolver_match.url_name == 'project_new' or request.resolver_match.url_name == 'project_overview' or request.resolver_match.url_name == 'project_outline' or request.resolver_match.url_name == 'chapter_edit' or request.resolver_match.url_name == 'chapter_read' or request.resolver_match.url_name == 'project_read' %} is-current{% endif %}" href="{% url 'taletomo:project_list' %}">My novels</a></li>
-          <li><a class="nav-item{% if request.resolver_match.url_name == 'job_list' or request.resolver_match.url_name == 'job_detail' %} is-current{% endif %}" href="{% url 'taletomo:job_list' %}">Draft activity</a></li>
-          <li><a class="nav-item{% if request.resolver_match.url_name == 'settings_providers' %} is-current{% endif %}" href="{% url 'taletomo:settings_providers' %}">AI providers</a></li>
-          <li><a class="nav-item{% if request.resolver_match.url_name == 'style_dictionary' %} is-current{% endif %}" href="{% url 'taletomo:style_dictionary' %}">Style dictionary</a></li>
-        </ul>
-        <div class="account-controls">
-          <span class="account-name">{{ user.get_username }}</span>
-          <form action="{% url 'logout' %}" method="post" class="logout-form">
-            {% csrf_token %}
-            <button type="submit" class="btn btn-quiet btn-sm">Sign out</button>
-          </form>
-        </div>
-
+  {% if user.is_authenticated %}
+    <header class="site-header mobile-only-header" role="banner">
+      <nav class="navbar" aria-label="Mobile navigation">
+        <a href="{% url 'taletomo:home' %}" class="navbar-brand" aria-label="TaleTomo writing studio">
+          <span class="brand-mark" aria-hidden="true">T</span>
+          <span class="brand-lockup"><strong>{{ app_name }}</strong></span>
+        </a>
         <button type="button" class="nav-toggle" aria-expanded="false" aria-controls="mobile-menu" aria-label="Open menu">
           <span class="nav-toggle-blade" aria-hidden="true"></span>
           <span class="nav-toggle-blade" aria-hidden="true"></span>
         </button>
-      {% else %}
-        <p class="public-tagline">A calm place to grow a story.</p>
-      {% endif %}
-    </nav>
-  </header>
+      </nav>
+    </header>
 
-  {% if user.is_authenticated %}
+    <aside class="studio-sidebar" aria-label="Studio navigation">
+      <div class="sidebar-top">
+        <a href="{% url 'taletomo:home' %}" class="navbar-brand sidebar-brand" aria-label="TaleTomo writing studio">
+          <span class="brand-mark" aria-hidden="true">T</span>
+          <span class="brand-lockup">
+            <strong>{{ app_name }}</strong>
+          </span>
+        </a>
+      </div>
+
+      <div class="sidebar-scroll">
+        {% if sidebar_projects %}
+          <div class="sidebar-switcher-wrap">
+            <label class="sidebar-group-label" for="sidebar-novel-switcher" style="padding-left:2px;">Active novel</label>
+            <select id="sidebar-novel-switcher" class="sidebar-novel-switcher" aria-label="Switch active novel" onchange="if(this.value) window.location.href = this.value;">
+              {% if not project or not project.id %}
+                <option value="" selected>Switch novel…</option>
+              {% endif %}
+              {% for sp in sidebar_projects %}
+                <option value="{% if request.resolver_match.url_name == 'project_studio' %}{% url 'taletomo:project_studio' sp.id %}{% else %}{% url 'taletomo:project_overview' sp.id %}{% endif %}" {% if project and project.id == sp.id %}selected{% endif %}>
+                  {% if sp.auto_run_status == 'running' %}● {% endif %}{{ sp.title|truncatechars:34 }}
+                </option>
+              {% endfor %}
+              <option value="{% url 'taletomo:project_new' %}">+ New novel…</option>
+            </select>
+          </div>
+        {% endif %}
+
+        <div class="sidebar-group">
+          <div class="sidebar-group-label">Workspace</div>
+          <a class="sidebar-link{% if request.resolver_match.url_name == 'home' %} is-current{% endif %}" href="{% url 'taletomo:home' %}">Writing desk</a>
+          <a class="sidebar-link{% if request.resolver_match.url_name == 'project_list' or request.resolver_match.url_name == 'project_new' %} is-current{% endif %}" href="{% url 'taletomo:project_list' %}">My novels</a>
+          <a class="sidebar-link{% if request.resolver_match.url_name == 'job_list' or request.resolver_match.url_name == 'job_detail' %} is-current{% endif %}" href="{% url 'taletomo:job_list' %}">Draft activity</a>
+          <a class="sidebar-link{% if request.resolver_match.url_name == 'settings_providers' %} is-current{% endif %}" href="{% url 'taletomo:settings_providers' %}">AI providers</a>
+          <a class="sidebar-link{% if request.resolver_match.url_name == 'style_dictionary' %} is-current{% endif %}" href="{% url 'taletomo:style_dictionary' %}">Style dictionary</a>
+        </div>
+
+        {% if project and project.id %}
+          <div class="sidebar-project-head" title="{{ project.title }}">{{ project.title }}</div>
+
+          <div class="sidebar-group">
+            <div class="sidebar-group-label">Studio</div>
+            <a class="sidebar-link{% if request.resolver_match.url_name == 'project_overview' %} is-current{% endif %}" href="{% url 'taletomo:project_overview' project.id %}">Overview</a>
+            <a class="sidebar-link{% if request.resolver_match.url_name == 'project_studio' %} is-current{% endif %}" href="{% url 'taletomo:project_studio' project.id %}">
+              <span>Agent Studio</span>
+              {% if project.auto_run_status == 'running' %}<span class="subnav-live-dot" aria-label="Running"></span>{% endif %}
+            </a>
+            <a class="sidebar-link{% if request.resolver_match.url_name == 'project_read' or request.resolver_match.url_name == 'chapter_read' %} is-current{% endif %}" href="{% url 'taletomo:project_read' project.id %}">Read Novel</a>
+          </div>
+
+          <div class="sidebar-group">
+            <div class="sidebar-group-label">Story</div>
+            <a class="sidebar-link{% if request.resolver_match.url_name == 'project_outline' or request.resolver_match.url_name == 'chapter_plan' or request.resolver_match.url_name == 'chapter_edit' %} is-current{% endif %}" href="{% url 'taletomo:project_outline' project.id %}">Outline</a>
+            <a class="sidebar-link{% if request.resolver_match.url_name == 'project_bible' %} is-current{% endif %}" href="{% url 'taletomo:project_bible' project.id %}">Bible</a>
+            <a class="sidebar-link{% if request.resolver_match.url_name == 'project_characters' or request.resolver_match.url_name == 'project_character_edit' %} is-current{% endif %}" href="{% url 'taletomo:project_characters' project.id %}">Characters</a>
+            <a class="sidebar-link{% if request.resolver_match.url_name == 'project_threads' or request.resolver_match.url_name == 'project_threads_matrix' %} is-current{% endif %}" href="{% url 'taletomo:project_threads' project.id %}">Plot Threads</a>
+          </div>
+
+          <div class="sidebar-group">
+            <div class="sidebar-group-label">World</div>
+            <a class="sidebar-link{% if request.resolver_match.url_name == 'project_locations' %} is-current{% endif %}" href="{% url 'taletomo:project_locations' project.id %}">Locations</a>
+            <a class="sidebar-link{% if request.resolver_match.url_name == 'project_factions' %} is-current{% endif %}" href="{% url 'taletomo:project_factions' project.id %}">Factions</a>
+            <a class="sidebar-link{% if request.resolver_match.url_name == 'project_rules' %} is-current{% endif %}" href="{% url 'taletomo:project_rules' project.id %}">World Rules</a>
+            <a class="sidebar-link{% if request.resolver_match.url_name == 'project_timeline' %} is-current{% endif %}" href="{% url 'taletomo:project_timeline' project.id %}">Timeline</a>
+          </div>
+
+          <div class="sidebar-group">
+            <div class="sidebar-group-label">Archive</div>
+            <a class="sidebar-link{% if request.resolver_match.url_name == 'project_versions' or request.resolver_match.url_name == 'compare_drafts' %} is-current{% endif %}" href="{% url 'taletomo:project_versions' project.id %}">Versions</a>
+            <a class="sidebar-link{% if request.resolver_match.url_name == 'project_export' %} is-current{% endif %}" href="{% url 'taletomo:project_export' project.id %}">Export &amp; Backup</a>
+          </div>
+        {% endif %}
+      </div>
+
+      <div class="sidebar-foot">
+        <span class="sidebar-user">{{ user.get_username }}</span>
+        <form action="{% url 'logout' %}" method="post" class="logout-form">
+          {% csrf_token %}
+          <button type="submit" class="btn btn-quiet btn-sm">Sign out</button>
+        </form>
+      </div>
+    </aside>
+
     <div class="mobile-menu" id="mobile-menu" hidden>
       <a class="menu-link" style="--i:0" href="{% url 'taletomo:home' %}">Writing desk <small>DESK</small></a>
       <a class="menu-link" style="--i:1" href="{% url 'taletomo:project_list' %}">My novels <small>LIBRARY</small></a>
       <a class="menu-link" style="--i:2" href="{% url 'taletomo:job_list' %}">Draft activity <small>JOB&nbsp;LOG</small></a>
       <a class="menu-link" style="--i:3" href="{% url 'taletomo:settings_providers' %}">AI providers <small>SETTINGS</small></a>
       <a class="menu-link" style="--i:4" href="{% url 'taletomo:style_dictionary' %}">Style dictionary <small>DICT</small></a>
+      {% if project and project.id %}
+        <div class="mobile-menu-label">{{ project.title|truncatechars:28 }}</div>
+        <a class="menu-link" href="{% url 'taletomo:project_overview' project.id %}">Overview <small>STUDIO</small></a>
+        <a class="menu-link" href="{% url 'taletomo:project_studio' project.id %}">Agent Studio <small>AGENTS</small></a>
+        <a class="menu-link" href="{% url 'taletomo:project_read' project.id %}">Read Novel <small>READ</small></a>
+        <a class="menu-link" href="{% url 'taletomo:project_outline' project.id %}">Outline <small>STORY</small></a>
+        <a class="menu-link" href="{% url 'taletomo:project_bible' project.id %}">Bible <small>STORY</small></a>
+        <a class="menu-link" href="{% url 'taletomo:project_characters' project.id %}">Characters <small>STORY</small></a>
+        <a class="menu-link" href="{% url 'taletomo:project_threads' project.id %}">Plot Threads <small>STORY</small></a>
+        <a class="menu-link" href="{% url 'taletomo:project_locations' project.id %}">Locations <small>WORLD</small></a>
+        <a class="menu-link" href="{% url 'taletomo:project_factions' project.id %}">Factions <small>WORLD</small></a>
+        <a class="menu-link" href="{% url 'taletomo:project_rules' project.id %}">World Rules <small>WORLD</small></a>
+        <a class="menu-link" href="{% url 'taletomo:project_timeline' project.id %}">Timeline <small>WORLD</small></a>
+        <a class="menu-link" href="{% url 'taletomo:project_versions' project.id %}">Versions <small>ARCHIVE</small></a>
+        <a class="menu-link" href="{% url 'taletomo:project_export' project.id %}">Export &amp; Backup <small>ARCHIVE</small></a>
+      {% endif %}
       <div class="menu-foot" style="--i:5">
         <span class="account-name">Signed in as {{ user.get_username }}</span>
         <form action="{% url 'logout' %}" method="post" class="logout-form">
@@ -67,6 +143,18 @@
         </form>
       </div>
     </div>
+  {% else %}
+    <header class="site-header" role="banner">
+      <nav class="navbar" aria-label="Main navigation">
+        <a href="{% url 'login' %}" class="navbar-brand" aria-label="TaleTomo writing studio">
+          <span class="brand-mark" aria-hidden="true">T</span>
+          <span class="brand-lockup">
+            <strong>{{ app_name }}</strong>
+          </span>
+        </a>
+        <p class="public-tagline">A calm place to grow a story.</p>
+      </nav>
+    </header>
   {% endif %}
 
   <main id="main-content" class="main-container" role="main">

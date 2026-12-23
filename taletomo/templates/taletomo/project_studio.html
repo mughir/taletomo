@@ -1,0 +1,433 @@
+{% extends "base.html" %}
+
+{% block title %}Agent Studio — {{ project.title }}{% endblock %}
+
+{% block content %}
+<header class="page-head" style="margin-bottom:14px;">
+  <p class="eyebrow-pill" style="margin-bottom:6px;">Autonomous studio</p>
+  <h1 style="font-size:1.95rem;margin:0;">Agent Studio</h1>
+</header>
+
+{% include "taletomo/_project_subnav.html" with active_tab="studio" %}
+
+<div id="autorun-studio" data-status-url="{% url 'taletomo:project_autorun_status' project.id %}" data-status="{{ project.auto_run_status }}">
+  <div class="card" style="padding:14px 18px;margin-bottom:16px;">
+    <div class="autorun-studio-head" style="margin-bottom:10px;align-items:center;">
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+        <span id="autorun-badge" class="autorun-pill is-{{ project.auto_run_status }}">
+          <span class="autorun-dot" aria-hidden="true"></span>
+          <span id="autorun-badge-text">{{ project.auto_run_status|upper }}</span>
+        </span>
+        <span style="font-size:0.88rem;color:var(--ink-soft);">
+          <strong id="autorun-progress-text">{{ approved_count }} / {{ project.auto_run_target_chapter }}</strong> chapters approved
+        </span>
+        <span id="autorun-sparkline-wrap" style="display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;background:var(--paper-deep);border:1px solid var(--hairline-soft);font-size:0.74rem;color:var(--ink-soft);" title="Reader Critic score trend (last 20 chapters)">
+          <span>Quality</span>
+          <svg id="autorun-sparkline" width="76" height="20" viewBox="0 0 76 20" aria-hidden="true"></svg>
+          <strong id="autorun-sparkline-latest" style="color:var(--ink);">—</strong>
+        </span>
+      </div>
+
+      <div class="autorun-actions" style="margin:0;">
+        <form method="post" action="{% url 'taletomo:project_autorun_start' project.id %}" style="margin:0;">
+          {% csrf_token %}
+          <button type="submit" class="btn btn-primary btn-sm">{% if project.auto_run_status == 'paused' %}Resume Auto-Run{% else %}Start Auto-Run{% endif %}</button>
+        </form>
+        <form method="post" action="{% url 'taletomo:project_autorun_pause' project.id %}" style="margin:0;">
+          {% csrf_token %}
+          <button type="submit" class="btn btn-secondary btn-sm">Pause</button>
+        </form>
+        <form method="post" action="{% url 'taletomo:project_autorun_stop' project.id %}" style="margin:0;">
+          {% csrf_token %}
+          <button type="submit" class="btn btn-secondary btn-sm btn-stop-outline">Stop</button>
+        </form>
+      </div>
+    </div>
+
+    <div id="autorun-live-line" class="autorun-summary-bar{% if project.auto_run_error %} is-error{% endif %}" style="margin:0;padding:8px 12px;font-size:0.84rem;">
+      {% if project.auto_run_error %}
+        <div><strong>Attention:</strong> {{ project.auto_run_error }}</div>
+      {% elif project.auto_run_last_feedback %}
+        <div>
+          <strong>Ch {{ project.auto_run_last_feedback.chapter_number|default:"—" }}</strong>
+          · {{ project.auto_run_last_feedback.stage|default:"idle"|title }}
+          {% if project.auto_run_last_feedback.score %}· Reader <strong>{{ project.auto_run_last_feedback.score }}/10</strong>{% endif %}
+          {% if project.auto_run_last_feedback.word_count %}· {{ project.auto_run_last_feedback.word_count }} words{% endif %}
+          {% if project.auto_run_last_feedback.revisions is not None %}· Rev {{ project.auto_run_last_feedback.revisions }}{% endif %}
+          {% if project.auto_run_last_feedback.blockers is not None %}· Blockers {{ project.auto_run_last_feedback.blockers }}{% endif %}
+        </div>
+      {% else %}
+        <div>Ready in Manual Mode. Configure Direction or click <strong>Start Auto-Run</strong>.</div>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="studio-grid">
+    <div>
+      <div class="autorun-console-wrap" style="margin-bottom:0;">
+        <div class="autorun-console-head" style="flex-wrap:wrap;gap:8px;padding:8px 12px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <h3>Thoughts</h3>
+            <select id="autorun-chapter-filter" aria-label="Filter by chapter" style="padding:3px 9px;border-radius:999px;border:1px solid var(--hairline);background:var(--paper-raised);color:var(--ink);font-family:var(--font-ui);font-size:0.74rem;font-weight:600;cursor:pointer;">
+              <option value="all">All chapters</option>
+            </select>
+          </div>
+          <div class="autorun-filters" id="autorun-filters" role="group" aria-label="Filter agent thoughts">
+            <button type="button" class="autorun-filter-chip active" data-role="all">All</button>
+            <button type="button" class="autorun-filter-chip" data-role="architect">Arch</button>
+            <button type="button" class="autorun-filter-chip" data-role="writer">Writer</button>
+            <button type="button" class="autorun-filter-chip" data-role="editor">Editor</button>
+            <button type="button" class="autorun-filter-chip" data-role="reader">Reader</button>
+            <button type="button" class="autorun-filter-chip" data-role="author">Author</button>
+            <button type="button" class="autorun-filter-chip" data-role="system">Sys</button>
+          </div>
+        </div>
+
+        <div id="autorun-console" class="autorun-feed" style="height:calc(100vh - 360px);min-height:280px;max-height:480px;">
+          {% if recent_logs %}
+            {% for entry in recent_logs %}
+              <div class="thought-item role-{{ entry.role }}">
+                <div class="thought-meta">
+                  <span class="thought-role">{{ entry.role|upper }}{% if entry.chapter %} · Ch {{ entry.chapter }}{% endif %}</span>
+                  <span>{{ entry.ts }}</span>
+                </div>
+                <div>{{ entry.message }}</div>
+                {% if entry.detail %}
+                  <div class="thought-detail">{{ entry.detail }}</div>
+                {% endif %}
+              </div>
+            {% endfor %}
+          {% else %}
+            <div class="autorun-empty">No agent activity yet. Start Auto-Run or send a steering note below.</div>
+          {% endif %}
+        </div>
+
+        <form id="autorun-steer-form" class="autorun-steer-bar" method="post" action="{% url 'taletomo:project_autorun_steer' project.id %}">
+          {% csrf_token %}
+          <input id="autorun-steer-input" type="text" name="message" class="form-control" placeholder="Steer agents mid-run… (e.g. “Raise tension and sharpen dialogue”)" autocomplete="off">
+          <button type="submit" class="btn btn-primary btn-sm">Send</button>
+        </form>
+      </div>
+    </div>
+
+    <div>
+      <div class="card" style="padding:14px 16px;">
+        <div class="studio-tabs" id="studio-inspector-tabs" role="tablist">
+          <button type="button" class="studio-tab active" data-tab="ledger" role="tab">Ledger</button>
+          <button type="button" class="studio-tab" data-tab="settings" role="tab">Direction</button>
+          <button type="button" class="studio-tab" data-tab="revise" role="tab">Revise Ch</button>
+          <button type="button" class="studio-tab" data-tab="links" role="tab">Links</button>
+        </div>
+
+        <div class="studio-tab-pane active" data-pane="ledger">
+          <dl class="ledger-list" id="story-ledger-body">
+            <div><dt>Story time</dt><dd id="ledger-date">{{ story_ledger.date|default:"—" }}</dd></div>
+            <div><dt>Current arc</dt><dd id="ledger-arc">{{ story_ledger.current_arc|default:"—" }}</dd></div>
+            <div><dt>Resources</dt><dd id="ledger-resources">{{ story_ledger.resources|default:"—" }}</dd></div>
+            <div><dt>Active stakes</dt><dd id="ledger-stakes">{{ story_ledger.stakes|default:"—" }}</dd></div>
+            <div><dt>Status</dt><dd id="ledger-position">{{ story_ledger.position|default:"—" }}</dd></div>
+          </dl>
+          <div class="ledger-mini-row">
+            <div class="ledger-mini-stat"><small>Issues</small><strong id="ledger-issues">{{ open_findings }}</strong></div>
+            <div class="ledger-mini-stat"><small>Tokens</small><strong id="ledger-total-tokens">{{ telemetry.total_tokens }}</strong></div>
+            <div class="ledger-mini-stat"><small>Avg / Ch</small><strong id="ledger-avg-tokens">{{ telemetry.avg_tokens }}</strong></div>
+          </div>
+          <div id="ledger-holdings" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;">
+            {% for h in story_ledger.holdings %}
+              <span class="badge badge-subtle">{{ h }}</span>
+            {% endfor %}
+          </div>
+        </div>
+
+        <div class="studio-tab-pane" data-pane="settings">
+          <form method="post" action="{% url 'taletomo:project_autorun_settings' project.id %}">
+            {% csrf_token %}
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;">
+              <label class="autorun-field">Target chapter
+                <input type="number" name="target_chapter" min="1" max="4000" value="{{ project.auto_run_target_chapter }}" class="form-control">
+              </label>
+              <label class="autorun-field">Reader gate
+                <input type="number" name="quality_threshold" min="1" max="10" value="{{ project.auto_run_quality_threshold }}" class="form-control">
+              </label>
+              <label class="autorun-field">Max revisions (0 = ∞)
+                <input type="number" name="max_revisions" min="0" max="10" value="{{ project.auto_run_max_revisions }}" class="form-control" title="0 = keep revising until Reader gate &amp; 0 blockers pass; N = revise up to N times then continue">
+              </label>
+              <label class="autorun-field">Pause every N
+                <input type="number" name="pause_every" min="0" max="100" value="{{ project.auto_run_pause_every }}" class="form-control" title="0 = continuous until target or stop">
+              </label>
+              <label class="autorun-field">Token cap (0 = ∞)
+                <input type="number" name="token_limit" min="0" step="10000" value="{{ project.auto_run_token_limit }}" class="form-control" title="Auto-pause when confirmed tokens reach this limit">
+              </label>
+              <label class="autorun-field">Cost cap $ (0 = ∞)
+                <input type="number" name="cost_limit_usd" min="0" step="0.50" value="{{ project.auto_run_cost_limit_usd|floatformat:2 }}" class="form-control" title="Auto-pause when confirmed cost reaches this USD cap">
+              </label>
+            </div>
+            <label class="autorun-field" style="margin-bottom:10px;">Author Direction
+              <textarea name="steering_note" rows="4" class="form-control" placeholder="Injected into Architect, Writer, Editor &amp; Reader.">{{ project.auto_run_steering_note }}</textarea>
+            </label>
+            <button type="submit" class="btn btn-secondary btn-sm" style="width:100%;">Save Direction &amp; Settings</button>
+          </form>
+        </div>
+
+        <div class="studio-tab-pane" data-pane="revise">
+          <p style="font-size:0.82rem;color:var(--ink-soft);margin:0 0 10px;">
+            Saves a new version (old draft kept), re-checks continuity, and re-scores with Reader.
+          </p>
+          <form method="post" action="{% url 'taletomo:project_autorun_revise_chapter' project.id %}">
+            {% csrf_token %}
+            <label class="autorun-field" style="margin-bottom:10px;">Chapter number
+              <input type="number" name="chapter_number" min="1" max="{{ project.target_chapters }}" value="1" class="form-control" required>
+            </label>
+            <label class="autorun-field" style="margin-bottom:10px;">Revision instruction
+              <textarea name="instruction" rows="4" class="form-control" placeholder="e.g. Tighten pacing in scene 1 and foreshadow the coming twist earlier." required></textarea>
+            </label>
+            <button type="submit" class="btn btn-secondary btn-sm" style="width:100%;">Unlock &amp; Revise Chapter</button>
+          </form>
+        </div>
+
+        <div class="studio-tab-pane" data-pane="links">
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <a href="{% url 'taletomo:project_read' project.id %}" class="btn btn-secondary btn-sm">Read Novel</a>
+            <a href="{% url 'taletomo:project_outline' project.id %}" class="btn btn-secondary btn-sm">Outline &amp; Chapter Plans</a>
+            <a href="{% url 'taletomo:project_versions' project.id %}" class="btn btn-secondary btn-sm">Versions &amp; Diff Compare</a>
+            <a href="{% url 'taletomo:project_bible' project.id %}" class="btn btn-secondary btn-sm">Tomo’s Memory (Bible)</a>
+            <a href="{% url 'taletomo:project_characters' project.id %}" class="btn btn-secondary btn-sm">Characters &amp; Voice</a>
+            <a href="{% url 'taletomo:project_export' project.id %}" class="btn btn-secondary btn-sm">Export &amp; Backup</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  (function() {
+    const panel = document.getElementById('autorun-studio');
+    if (!panel) return;
+    const statusUrl = panel.dataset.statusUrl;
+    const badge = document.getElementById('autorun-badge');
+    const badgeText = document.getElementById('autorun-badge-text');
+    const progressText = document.getElementById('autorun-progress-text');
+    const strip = document.getElementById('subnav-autorun-strip');
+    const liveLine = document.getElementById('autorun-live-line');
+    const consoleBox = document.getElementById('autorun-console');
+    const filterBar = document.getElementById('autorun-filters');
+    const chapterSelect = document.getElementById('autorun-chapter-filter');
+    const steerForm = document.getElementById('autorun-steer-form');
+    const steerInput = document.getElementById('autorun-steer-input');
+    const steeringTextarea = panel.querySelector('textarea[name="steering_note"]');
+    const studioTabs = document.getElementById('studio-inspector-tabs');
+
+    if (studioTabs) {
+      studioTabs.addEventListener('click', function(ev) {
+        const btn = ev.target.closest('.studio-tab');
+        if (!btn) return;
+        const target = btn.dataset.tab;
+        studioTabs.querySelectorAll('.studio-tab').forEach(b => b.classList.toggle('active', b === btn));
+        panel.querySelectorAll('.studio-tab-pane').forEach(pane => pane.classList.toggle('active', pane.dataset.pane === target));
+      });
+    }
+
+    let activeRoleFilter = 'all';
+    let activeChapterFilter = 'all';
+    let latestEntries = [];
+
+    function escapeHtml(str) {
+      return String(str || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function syncChapterOptions(chapters) {
+      if (!chapterSelect || !Array.isArray(chapters)) return;
+      const sorted = chapters.map(String);
+      const existing = Array.from(chapterSelect.options).map(o => o.value).slice(1).join(',');
+      const next = sorted.join(',');
+      if (existing === next) return;
+      const prevVal = activeChapterFilter;
+      chapterSelect.innerHTML = '<option value="all">All chapters</option>' +
+        sorted.map(ch => '<option value="' + escapeHtml(ch) + '">Chapter ' + escapeHtml(ch) + '</option>').join('');
+      if (prevVal !== 'all' && sorted.includes(prevVal)) {
+        chapterSelect.value = prevVal;
+      }
+    }
+
+    function updateTelemetry(telemetry) {
+      if (!telemetry) return;
+      const tot = document.getElementById('ledger-total-tokens');
+      const avg = document.getElementById('ledger-avg-tokens');
+      if (tot && telemetry.total_tokens !== undefined) tot.textContent = Number(telemetry.total_tokens).toLocaleString();
+      if (avg && telemetry.avg_tokens !== undefined) avg.textContent = Number(telemetry.avg_tokens).toLocaleString();
+
+      const svg = document.getElementById('autorun-sparkline');
+      const latest = document.getElementById('autorun-sparkline-latest');
+      const scores = Array.isArray(telemetry.scores) ? telemetry.scores : [];
+      if (!svg || scores.length === 0) return;
+
+      const w = 76, h = 20, pad = 3;
+      const pts = scores.map((s, idx) => {
+        const x = scores.length === 1 ? w / 2 : pad + (idx / (scores.length - 1)) * (w - pad * 2);
+        const y = h - pad - ((Math.max(1, Math.min(10, s.score)) - 1) / 9) * (h - pad * 2);
+        return [x.toFixed(1), y.toFixed(1), s.ch, s.score];
+      });
+      const line = pts.map(p => p[0] + ',' + p[1]).join(' ');
+      const circles = pts.map(p => '<circle cx="' + p[0] + '" cy="' + p[1] + '" r="2" fill="var(--primary)"><title>Ch ' + p[2] + ': ' + p[3] + '/10</title></circle>').join('');
+      svg.innerHTML = (pts.length > 1 ? '<polyline fill="none" stroke="var(--primary)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" points="' + line + '"/>' : '') + circles;
+      if (latest) latest.textContent = scores[scores.length - 1].score + '/10';
+    }
+
+    function updateLedger(ledger, openFindings) {
+      if (!ledger) return;
+      const setTxt = (id, val) => { const el = document.getElementById(id); if (el && val !== undefined && val !== '') el.textContent = val; };
+      setTxt('ledger-date', ledger.date);
+      setTxt('ledger-arc', ledger.current_arc);
+      setTxt('ledger-resources', ledger.resources || ledger.cash);
+      setTxt('ledger-stakes', ledger.stakes || ledger.debt_ratio);
+      setTxt('ledger-position', ledger.position || ledger.net_worth);
+      if (openFindings !== undefined) setTxt('ledger-issues', String(openFindings));
+      const box = document.getElementById('ledger-holdings');
+      if (box && Array.isArray(ledger.holdings)) {
+        box.innerHTML = ledger.holdings.map(h => '<span class="badge badge-subtle">' + escapeHtml(h) + '</span>').join('');
+      }
+    }
+
+    function applyFilterToDom(entries) {
+      if (!consoleBox) return;
+      if (!entries || entries.length === 0) {
+        const parts = [];
+        if (activeChapterFilter !== 'all') parts.push('Chapter ' + activeChapterFilter);
+        if (activeRoleFilter !== 'all') parts.push(activeRoleFilter.toUpperCase());
+        const label = parts.length ? parts.join(' · ') : 'agent';
+        consoleBox.innerHTML = '<div class="autorun-empty">No thoughts for ' + escapeHtml(label) + ' yet.</div>';
+        return;
+      }
+
+      const nearBottom = (consoleBox.scrollHeight - consoleBox.scrollTop - consoleBox.clientHeight) < 80;
+      consoleBox.innerHTML = entries.map(e => {
+        const role = (e.role || 'system').toLowerCase();
+        const ch = e.chapter ? (' · Ch ' + escapeHtml(e.chapter)) : '';
+        const detail = e.detail ? ('<div class="thought-detail">' + escapeHtml(e.detail) + '</div>') : '';
+        return '<div class="thought-item role-' + escapeHtml(role) + '" data-role="' + escapeHtml(role) + '" data-chapter="' + escapeHtml(e.chapter ?? '') + '">' +
+          '<div class="thought-meta">' +
+            '<span class="thought-role">' + escapeHtml(role.toUpperCase()) + ch + '</span>' +
+            '<span>' + escapeHtml(e.ts) + '</span>' +
+          '</div>' +
+          '<div>' + escapeHtml(e.message) + '</div>' +
+          detail +
+        '</div>';
+      }).join('');
+      if (nearBottom) consoleBox.scrollTop = consoleBox.scrollHeight;
+    }
+
+    function renderLog(entries, chapters) {
+      if (!Array.isArray(entries)) return;
+      latestEntries = entries;
+      if (chapters) syncChapterOptions(chapters);
+      applyFilterToDom(latestEntries);
+    }
+
+    function filteredStatusUrl() {
+      const params = new URLSearchParams();
+      if (activeChapterFilter !== 'all') params.set('chapter', activeChapterFilter);
+      if (activeRoleFilter !== 'all') params.set('role', activeRoleFilter);
+      const q = params.toString();
+      return q ? (statusUrl + '?' + q) : statusUrl;
+    }
+
+    async function fetchFiltered() {
+      try {
+        const res = await fetch(filteredStatusUrl(), { credentials: 'same-origin' });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.log) renderLog(data.log, data.chapters);
+        if (data.story_ledger) updateLedger(data.story_ledger, data.open_findings);
+        if (data.telemetry) updateTelemetry(data.telemetry);
+      } catch (e) {}
+    }
+
+    if (chapterSelect) {
+      chapterSelect.addEventListener('change', function() {
+        activeChapterFilter = chapterSelect.value || 'all';
+        fetchFiltered();
+      });
+    }
+
+    if (filterBar) {
+      filterBar.addEventListener('click', function(ev) {
+        const btn = ev.target.closest('.autorun-filter-chip');
+        if (!btn) return;
+        activeRoleFilter = btn.dataset.role || 'all';
+        filterBar.querySelectorAll('.autorun-filter-chip').forEach(b => b.classList.toggle('active', b === btn));
+        fetchFiltered();
+      });
+    }
+
+    // Hydrate chapter dropdown and latestEntries immediately on load
+    fetchFiltered();
+
+    if (consoleBox) consoleBox.scrollTop = consoleBox.scrollHeight;
+
+    if (steerForm) {
+      steerForm.addEventListener('submit', async function(ev) {
+        ev.preventDefault();
+        const msg = (steerInput.value || '').trim();
+        if (!msg) return;
+        const formData = new FormData(steerForm);
+        steerInput.value = '';
+        try {
+          const res = await fetch(steerForm.action, {
+            method: 'POST',
+            body: formData,
+            credentials: 'same-origin',
+          });
+          if (!res.ok) return;
+          const data = await res.json();
+          if (data.log) renderLog(data.log);
+          if (steeringTextarea && data.steering_note !== undefined) {
+            steeringTextarea.value = data.steering_note;
+          }
+          if (consoleBox) consoleBox.scrollTop = consoleBox.scrollHeight;
+        } catch (e) {}
+      });
+    }
+
+    async function poll() {
+      try {
+        const res = await fetch(filteredStatusUrl(), { credentials: 'same-origin' });
+        if (!res.ok) return;
+        const data = await res.json();
+        const status = data.status || 'idle';
+        badge.className = 'autorun-pill is-' + status;
+        if (badgeText) badgeText.textContent = status.toUpperCase();
+        if (progressText) progressText.textContent = data.approved_count + ' / ' + data.target_chapter;
+        if (strip) strip.className = 'autorun-strip is-' + status;
+        if (data.story_ledger) updateLedger(data.story_ledger, data.open_findings);
+        if (data.telemetry) updateTelemetry(data.telemetry);
+
+        const fb = data.last_feedback || {};
+        if (data.error) {
+          liveLine.classList.add('is-error');
+          liveLine.innerHTML = '<div><strong>Attention:</strong> ' + escapeHtml(data.error) + '</div>';
+        } else if (fb.chapter_number) {
+          liveLine.classList.remove('is-error');
+          let html = '<div><strong>Chapter ' + escapeHtml(fb.chapter_number) + '</strong>' +
+            ' · Stage: <strong>' + escapeHtml(fb.stage || 'idle') + '</strong>';
+          if (fb.score) html += ' · Reader score: <strong>' + escapeHtml(fb.score) + '/10</strong>';
+          if (fb.word_count) html += ' · ' + escapeHtml(fb.word_count) + ' words';
+          if (fb.revisions !== undefined) html += ' · Revisions: ' + escapeHtml(fb.revisions);
+          if (fb.blockers !== undefined) html += ' · Blockers: ' + escapeHtml(fb.blockers);
+          html += '</div>';
+          if (fb.next_chapter_note) html += '<div><strong>Next-chapter note:</strong> ' + escapeHtml(fb.next_chapter_note) + '</div>';
+          liveLine.innerHTML = html;
+        }
+        if (data.log) renderLog(data.log, data.chapters);
+        if (status === 'running') {
+          setTimeout(poll, 2500);
+        }
+      } catch (e) {}
+    }
+
+    if (panel.dataset.status === 'running') {
+      setTimeout(poll, 2500);
+    }
+  })();
+</script>
+{% endblock %}

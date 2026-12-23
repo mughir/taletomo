@@ -23,10 +23,10 @@
   <div>
     <div class="card">
       <div class="card-header">
-        <h2>Plot threads ledger ({{ threads_data|length|default:threads.count }})</h2>
+        <h2>Plot threads ledger ({{ threads_data|length }})</h2>
       </div>
 
-      {% if threads_data or threads %}
+      {% if threads_data %}
         <div class="stack">
           {% for item in threads_data %}
             {% with t=item.thread %}

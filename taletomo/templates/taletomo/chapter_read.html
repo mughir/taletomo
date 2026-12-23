@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% load prose_filters %}
 
 {% block title %}Ch {{ chapter.chapter_number }}: {{ chapter.title|default:"Chapter" }} — {{ project.title }}{% endblock %}
 
@@ -38,12 +39,12 @@
   /* Themes */
   body.reader-active.reader-theme-light,
   .reader-theme-light {
-    --reader-bg: #fbf9f4;
-    --reader-text: #24211d;
-    --reader-muted: #726c63;
-    --reader-border: #e6e2d8;
-    --reader-card: #f4efe4;
-    --reader-accent: #8b3a16;
+    --reader-bg: var(--paper, #f5f2e9);
+    --reader-text: var(--ink, #26241c);
+    --reader-muted: var(--ink-soft, #5d5a4b);
+    --reader-border: var(--hairline, rgba(38, 36, 28, 0.12));
+    --reader-card: var(--paper-raised, #fdfcf6);
+    --reader-accent: var(--primary, #3c6350);
   }
   body.reader-active.reader-theme-sepia,
   .reader-theme-sepia {
@@ -112,14 +113,18 @@
     gap: 8px;
     font-size: 0.88rem;
     color: var(--reader-muted);
+    min-width: 0;
+    flex: 1;
     overflow: hidden;
     white-space: nowrap;
-    text-overflow: ellipsis;
   }
   .reader-crumbs a {
     color: var(--reader-muted);
     text-decoration: none;
     font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .reader-crumbs a:hover {
     color: var(--reader-text);
@@ -128,14 +133,20 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-shrink: 0;
   }
 
   /* Reader control buttons */
   .reader-btn {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 6px;
-    padding: 6px 12px;
+    height: 36px;
+    padding: 0 12px;
+    line-height: 1;
+    white-space: nowrap;
+    flex-shrink: 0;
     border-radius: 6px;
     border: 1px solid var(--reader-border);
     background: var(--reader-card);
@@ -364,7 +375,7 @@
 {% endblock %}
 
 {% block content %}
-<div id="reader-app" class="reader-viewport reader-theme-sepia font-serif size-md width-standard">
+<div id="reader-app" class="reader-viewport reader-theme-light">
 
   <!-- Top sticky reading toolbar -->
   <header class="reader-nav-sticky">
@@ -374,9 +385,7 @@
         <a href="{% url 'taletomo:project_overview' project.id %}">← {{ project.title }}</a>
         <span aria-hidden="true">/</span>
         <span>Ch {{ chapter.chapter_number }}</span>
-        <span v-if="readingPct > 0" class="badge badge-subtle" style="font-size: 0.72rem; padding: 2px 6px;" v-cloak>
-          {{ readingPct }}% read
-        </span>
+        <span v-if="readingPct > 0" class="badge badge-subtle" style="font-size: 0.72rem; padding: 2px 6px; flex-shrink: 0;" v-text="readingPct + '% read'" v-cloak></span>
       </div>
 
       <div class="reader-controls">
@@ -395,20 +404,25 @@
         {% endif %}
 
         <button type="button" class="reader-btn" @click="showToc = true" title="Table of Contents">
-          📖 Contents
+          Contents
         </button>
 
         <button type="button" class="reader-btn" @click="showSettings = !showSettings" title="Typography & Theme">
-          ⚙️ Aa
+          Aa
+        </button>
+
+        <button type="button" class="reader-btn" @click="toggleImmersive" :title="immersive ? 'Show Studio Sidebar' : 'Hide Sidebar (Immersive Mode)'">
+          <span v-if="!immersive">Immersive</span>
+          <span v-else>Sidebar</span>
         </button>
 
         <button type="button" class="reader-btn" @click="toggleFullscreen" :title="isFullscreen ? 'Exit Fullscreen (F)' : 'Fullscreen (F)'">
-          <span v-if="!isFullscreen">⛶ Fullscreen</span>
-          <span v-else>⛶ Exit</span>
+          <span v-if="!isFullscreen">Fullscreen</span>
+          <span v-else>Exit</span>
         </button>
 
         <a href="{% url 'taletomo:chapter_edit' project.id chapter.id %}" class="reader-btn" title="Switch to Author Workbench">
-          ✏️ Edit
+          Edit
         </a>
       </div>
     </div>
@@ -478,13 +492,18 @@
         <h3 style="margin: 0; font-size: 1.15rem;">Table of Contents</h3>
         <button type="button" class="reader-btn" @click="showToc = false">✕</button>
       </div>
-      <p style="font-size: 0.85rem; color: var(--reader-muted); margin-bottom: 16px;">
+      <p style="font-size: 0.85rem; color: var(--reader-muted); margin-bottom: 12px;">
         {{ total_chapters }} planned chapters · {{ project.title }}
       </p>
 
-      <div class="toc-list">
+      <div style="display:flex;gap:6px;margin-bottom:12px;">
+        <input id="toc-search-input" type="search" placeholder="Search chapter…" oninput="window.__filterToc && window.__filterToc(this.value)" style="flex:1;padding:6px 10px;border-radius:6px;border:1px solid var(--reader-border);background:var(--reader-card);color:var(--reader-text);font-size:0.84rem;">
+        <input id="toc-jump-input" type="number" min="1" max="{{ total_chapters }}" placeholder="#" aria-label="Jump to chapter number" onkeydown="if(event.key==='Enter'){event.preventDefault();window.__jumpToc && window.__jumpToc(this.value);}" style="width:62px;padding:6px 8px;border-radius:6px;border:1px solid var(--reader-border);background:var(--reader-card);color:var(--reader-text);font-size:0.84rem;">
+      </div>
+
+      <div class="toc-list" id="toc-list">
         {% for ch in all_chapters %}
-          <a href="{% url 'taletomo:chapter_read' project.id ch.id %}" class="toc-item {% if ch.id == chapter.id %}current{% endif %}">
+          <a href="{% url 'taletomo:chapter_read' project.id ch.id %}" class="toc-item {% if ch.id == chapter.id %}current{% endif %}" data-chapter-num="{{ ch.chapter_number }}" data-search="chapter {{ ch.chapter_number }} {{ ch.title|default:'Untitled'|lower }}">
             <span>Chapter {{ ch.chapter_number }}: {{ ch.title|default:"Untitled" }}</span>
             {% if ch.has_draft %}
               <span style="font-size: 0.75rem; color: var(--reader-accent); font-weight: 600;">Ready</span>
@@ -505,7 +524,7 @@
       <div class="chapter-reading-meta">
         {% if word_count %}
           <span>~{{ reading_minutes }} min read</span>
-          <span aria-hidden="true">·</span>
+          <span aria-hidden="true" style="margin: 0 6px;">·</span>
           <span>{{ word_count }} words</span>
         {% else %}
           <span>Unpublished chapter</span>
@@ -513,7 +532,7 @@
       </div>
     </div>
 
-    {% if active_job %}
+    {% if active_job and not active_draft %}
       <!-- Live Generation Banner -->
       <div class="reader-gen-banner">
         <div class="reader-gen-spinner"></div>
@@ -547,8 +566,10 @@
         {% for para in active_draft.prose_content.splitlines %}
           {% if para.strip == "* * *" or para.strip == "***" or para.strip == "---" %}
             <div class="scene-divider" aria-hidden="true">✦ ✦ ✦</div>
+          {% elif para.strip|slice:":2" == "# " or para.strip|slice:":3" == "## " %}
+            {# Skip raw markdown duplicate chapter heading inside prose body #}
           {% elif para.strip %}
-            <p>{{ para }}</p>
+            <p>{{ para|render_inline_md }}</p>
           {% endif %}
         {% endfor %}
       </div>
@@ -595,6 +616,22 @@
 
 {% block extra_scripts %}
 <script>
+  window.__filterToc = function(q) {
+    const query = (q || '').trim().toLowerCase();
+    const list = document.getElementById('toc-list');
+    if (!list) return;
+    list.querySelectorAll('.toc-item').forEach(el => {
+      const hay = el.dataset.search || el.textContent.toLowerCase();
+      el.style.display = (!query || hay.includes(query)) ? '' : 'none';
+    });
+  };
+  window.__jumpToc = function(num) {
+    const target = String(parseInt(num, 10));
+    const el = document.querySelector('#toc-list .toc-item[data-chapter-num="' + target + '"]');
+    if (el) window.location.href = el.href;
+  };
+</script>
+<script>
   (function() {
     const { createApp } = Vue;
 
@@ -604,7 +641,8 @@
           showSettings: false,
           showToc: false,
           isFullscreen: false,
-          theme: localStorage.getItem('taletomo_reader_theme') || 'sepia',
+          immersive: localStorage.getItem('taletomo_reader_immersive') === 'true',
+          theme: localStorage.getItem('taletomo_reader_theme') || 'light',
           font: localStorage.getItem('taletomo_reader_font') || 'serif',
           size: localStorage.getItem('taletomo_reader_size') || 'md',
           width: localStorage.getItem('taletomo_reader_width') || 'standard',
@@ -615,7 +653,6 @@
         };
       },
       mounted() {
-        document.body.classList.add('reader-active');
         this.applyPreferences();
         window.addEventListener('scroll', this.updateProgress);
         window.addEventListener('keydown', this.handleKeydown);
@@ -625,6 +662,10 @@
         if (this.activeJobId) {
           this.pollJob();
         }
+        // Save reading bookmark on chapter open
+        this._bookmarkUrl = "{% url 'taletomo:chapter_read_bookmark' project.id chapter.id %}";
+        this._bookmarkCsrf = "{{ csrf_token }}";
+        this._saveBookmark(0);
       },
       beforeUnmount() {
         window.removeEventListener('scroll', this.updateProgress);
@@ -661,6 +702,11 @@
           this.spacing = s;
           localStorage.setItem('taletomo_reader_spacing', s);
         },
+        toggleImmersive() {
+          this.immersive = !this.immersive;
+          localStorage.setItem('taletomo_reader_immersive', this.immersive ? 'true' : 'false');
+          this.applyPreferences();
+        },
         applyPreferences() {
           const themeClasses = ['reader-theme-light', 'reader-theme-sepia', 'reader-theme-dark', 'reader-theme-midnight'];
           const app = document.getElementById('reader-app');
@@ -669,9 +715,17 @@
             app.classList.add('reader-theme-' + this.theme);
           }
           if (document.body) {
+            document.body.classList.toggle('reader-active', this.immersive);
             document.body.classList.remove(...themeClasses);
             document.body.classList.add('reader-theme-' + this.theme);
           }
+        },
+        _saveBookmark(pct) {
+          if (!this._bookmarkUrl) return;
+          const fd = new FormData();
+          fd.append('scroll_pct', String(pct || 0));
+          fd.append('csrfmiddlewaretoken', this._bookmarkCsrf || '');
+          fetch(this._bookmarkUrl, { method: 'POST', body: fd, credentials: 'same-origin' }).catch(() => {});
         },
         updateProgress() {
           const docHeight = document.documentElement.scrollHeight - document.documentElement.clientHeight;
@@ -681,6 +735,8 @@
             const pct = Math.min(100, Math.max(0, (scrollPos / docHeight) * 100));
             progressEl.style.width = pct + '%';
             this.readingPct = Math.round(pct);
+            clearTimeout(this._bmTimer);
+            this._bmTimer = setTimeout(() => this._saveBookmark(this.readingPct), 1200);
           }
         },
         toggleFullscreen() {

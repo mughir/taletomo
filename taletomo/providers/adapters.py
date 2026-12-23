@@ -513,12 +513,20 @@ class OpenAICompatibleAdapter(BaseProviderAdapter):
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
 
+        profile = (
+            self.config.model_profiles.get(selected_model, {})
+            if isinstance(self.config.model_profiles, dict)
+            else {}
+        )
         payload: Dict[str, Any] = {
             "model": selected_model,
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": temperature,
         }
+        extra_payload = profile.get("extra_payload") if isinstance(profile, dict) else None
+        if isinstance(extra_payload, dict):
+            payload.update(extra_payload)
         if response_format:
             payload["response_format"] = response_format
 
@@ -561,13 +569,19 @@ class OpenAICompatibleAdapter(BaseProviderAdapter):
             choice = choices[0]
             message = choice.get("message", {})
             content = message.get("content") or ""
+            if not content.strip():
+                finish_reason = choice.get("finish_reason")
+                if finish_reason == "length" and message.get("reasoning_content"):
+                    raise RuntimeError(
+                        "Provider exhausted max_tokens on reasoning_content and returned empty content. "
+                        "Increase max_tokens or disable thinking via model_profiles.extra_payload."
+                    )
             usage = data.get("usage", {})
             p_tokens = int(usage.get("prompt_tokens") or 0)
             c_tokens = int(usage.get("completion_tokens") or 0)
             t_tokens = int(usage.get("total_tokens") or (p_tokens + c_tokens))
 
             # Calculate estimated cost if pricing profile is available
-            profile = self.config.model_profiles.get(selected_model, {}) if isinstance(self.config.model_profiles, dict) else {}
             price_in = safe_decimal(profile.get("pricing_input_per_m"), "0.0")
             price_out = safe_decimal(profile.get("pricing_output_per_m"), "0.0")
             raw_cost = (Decimal(p_tokens) * price_in / Decimal(1000000)) + (

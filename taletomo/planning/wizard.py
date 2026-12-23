@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 from typing import Any, Dict, List, Optional
 from django.db import transaction
@@ -6,6 +7,8 @@ from taletomo.canon.models import Character, Faction, Location, WorldRule
 from taletomo.planning.models import Project
 from taletomo.planning.services import PlanningService
 from taletomo.providers.adapters import BaseProviderAdapter, ProviderGateway
+
+logger = logging.getLogger(__name__)
 
 
 class WorldbuildingWizardService:
@@ -32,8 +35,8 @@ class WorldbuildingWizardService:
                 match = re.search(r"\{.*\}", resp.content, re.DOTALL)
                 if match:
                     return json.loads(match.group(0))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Wizard LLM call failed, using fallback: %s", exc)
 
         # Deterministic rich fallback
         return {
@@ -74,8 +77,8 @@ class WorldbuildingWizardService:
                 match = re.search(r"\[.*\]", resp.content, re.DOTALL)
                 if match:
                     return json.loads(match.group(0))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Wizard LLM call failed, using fallback: %s", exc)
 
         # Deterministic rich fallback
         return [
@@ -125,8 +128,8 @@ class WorldbuildingWizardService:
                 match = re.search(r"\[.*\]", resp.content, re.DOTALL)
                 if match:
                     return json.loads(match.group(0))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Wizard LLM call failed, using fallback: %s", exc)
 
         # Deterministic rich fallback
         return [
@@ -176,8 +179,8 @@ class WorldbuildingWizardService:
                 match = re.search(r"\{.*\}", resp.content, re.DOTALL)
                 if match:
                     return json.loads(match.group(0))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Wizard LLM call failed, using fallback: %s", exc)
 
         c1 = max(1, target_chapters // 4)
         c2 = max(1, target_chapters // 2)

@@ -25,11 +25,10 @@
     <div class="writer-actions">
       <form method="post" action="{% url 'taletomo:chapter_generate' project.id chapter.id %}">
         {% csrf_token %}
-        <button type="submit" class="btn btn-primary" {% if chapter.status == 'locked' %}disabled title="Chapter is locked"{% endif %}>Generate a draft</button>
+        <button type="submit" class="btn btn-primary btn-sm" {% if chapter.status == 'locked' %}disabled title="Chapter is locked"{% endif %}>Generate draft</button>
       </form>
-      <a href="{% url 'taletomo:chapter_read' project.id chapter.id %}" class="btn btn-secondary" title="Read in distraction-free Reader Mode">📖 Read Mode</a>
-      <a href="{% url 'taletomo:chapter_plan' project.id chapter.id %}" class="btn btn-secondary">Chapter contract</a>
-      <a href="{% url 'taletomo:project_outline' project.id %}" class="btn btn-quiet">All chapters</a>
+      <a href="{% url 'taletomo:chapter_read' project.id chapter.id %}" class="btn btn-secondary btn-sm">Read</a>
+      <a href="{% url 'taletomo:chapter_plan' project.id chapter.id %}" class="btn btn-outline btn-sm">Contract</a>
     </div>
   </header>
 
@@ -86,6 +85,29 @@
               </li>
             {% endfor %}
           </ol>
+        </section>
+      {% endif %}
+
+      <section class="rail-section" aria-labelledby="pinned-notes-heading">
+        <p class="rail-label" id="pinned-notes-heading">PINNED CHAPTER NOTE</p>
+        <form method="post" action="{% url 'taletomo:chapter_notes_save' project.id chapter.id %}" style="margin-top:8px;">
+          {% csrf_token %}
+          <textarea name="author_notes" rows="3" class="form-control" style="font-size:0.78rem;padding:6px 8px;margin-bottom:6px;" placeholder="Notes for Architect &amp; Editor on this chapter…">{{ chapter.author_notes }}</textarea>
+          <button type="submit" class="btn btn-outline btn-sm btn-block">Save note</button>
+        </form>
+      </section>
+
+      {% if beat_checklist %}
+        <section class="rail-section" aria-labelledby="beats-checklist-heading">
+          <p class="rail-label" id="beats-checklist-heading">BEAT CHECKLIST</p>
+          <ul style="list-style:none;padding:0;margin:8px 0 0;display:flex;flex-direction:column;gap:5px;font-size:0.75rem;">
+            {% for b in beat_checklist %}
+              <li style="display:flex;gap:6px;align-items:flex-start;color:{% if b.ok is True %}var(--success){% elif b.ok is False %}var(--warning){% else %}var(--ink-soft){% endif %};">
+                <span aria-hidden="true">{% if b.ok is True %}✓{% elif b.ok is False %}○{% else %}·{% endif %}</span>
+                <span>{{ b.text|truncatechars:64 }}</span>
+              </li>
+            {% endfor %}
+          </ul>
         </section>
       {% endif %}
 
@@ -212,15 +234,12 @@
             transition: all 0.15s ease;
           }
         </style>
-        <div class="copilot-bar" id="copilot-container" style="background: var(--paper-raised); border: 1px solid var(--hairline); border-radius: var(--radius-card); padding: 0.95rem 1.25rem; margin-bottom: 1rem; box-shadow: var(--shadow-ambient);">
-          <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.6rem;">
-            <div style="display: flex; align-items: center; gap: 0.6rem;">
-              <span style="font-size: 1.25rem;">✨</span>
-              <div>
-                <strong style="color: var(--ink);">Interactive Prose Co-Pilot</strong>
-                <p style="margin: 0; font-size: 0.82rem; color: var(--ink-soft);">Highlight text in the manuscript, then choose an editorial transformation:</p>
-              </div>
-            </div>
+        <details class="copilot-bar" id="copilot-container" style="background: var(--paper-raised); border: 1px solid var(--hairline); border-radius: var(--radius-card); padding: 0.55rem 0.9rem; margin-bottom: 0.75rem; box-shadow: var(--shadow-ambient);">
+          <summary style="cursor:pointer;display:flex;align-items:center;justify-content:space-between;font-size:0.84rem;font-weight:600;color:var(--ink);list-style:none;">
+            <span>Prose Co-Pilot <small style="font-weight:400;color:var(--ink-soft);margin-left:6px;">Highlight text, then pick an edit</small></span>
+            <span style="font-size:0.75rem;color:var(--ink-faint);">Toggle ▾</span>
+          </summary>
+          <div style="margin-top:0.65rem;display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem;">
             <div style="display: flex; gap: 0.4rem; flex-wrap: wrap; align-items: center;">
               <button type="button" class="btn btn-secondary copilot-chip" onclick="triggerCopilot('show_not_tell')">🎭 Show, Don't Tell</button>
               <button type="button" class="btn btn-secondary copilot-chip" onclick="triggerCopilot('sensory_immersion')">👁️ Sensory Immersion</button>
@@ -242,7 +261,7 @@
           </div>
           
           <div id="copilot-custom-row" style="margin-top: 0.75rem; display: flex; gap: 0.5rem; align-items: center;">
-            <input type="text" id="copilot-instruction" class="form-control" style="font-size: 0.85rem; padding: 0.45rem 0.8rem;" placeholder="Optional specific author directive (e.g. 'Make Alaric sound more cynical', 'add smell of burning pine')...">
+            <input type="text" id="copilot-instruction" class="form-control" style="font-size: 0.85rem; padding: 0.45rem 0.8rem;" placeholder="Optional directive (e.g. 'Make dialogue sharper')">
             <button type="button" class="btn btn-primary copilot-chip" style="white-space: nowrap;" onclick="triggerCopilot('show_not_tell')">Apply Directive ↵</button>
           </div>
 
@@ -273,7 +292,7 @@
               <button type="button" class="btn btn-primary btn-sm" id="btn-replace-selection" onclick="applyCopilotReplacement()">✓ Accept & Replace Selection</button>
             </div>
           </div>
-        </div>
+        </details>
 
         <label for="prose-textarea" class="sr-only">Chapter prose</label>
         <textarea id="prose-textarea" name="prose_content" form="manuscript-editor" class="manuscript-textarea" {% if chapter.status == 'locked' %}readonly{% endif %} placeholder="Begin with the moment everything changes…">{{ active_draft.prose_content|default:"" }}</textarea>

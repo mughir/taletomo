@@ -1,14 +1,30 @@
-<div class="subnav" role="navigation" aria-label="Project Sections">
-  <a href="{% url 'taletomo:project_overview' project.id %}" class="subnav-link {% if active_tab == 'overview' %}active{% endif %}">Overview</a>
-  <a href="{% url 'taletomo:project_read' project.id %}" class="subnav-link {% if active_tab == 'read' %}active{% endif %}">📖 Read Novel</a>
-  <a href="{% url 'taletomo:project_outline' project.id %}" class="subnav-link {% if active_tab == 'outline' %}active{% endif %}">Outline ({{ project.target_chapters }} Chs)</a>
-  <a href="{% url 'taletomo:project_bible' project.id %}" class="subnav-link {% if active_tab == 'bible' %}active{% endif %}">Tomo's Memory (Bible)</a>
-  <a href="{% url 'taletomo:project_characters' project.id %}" class="subnav-link {% if active_tab == 'characters' %}active{% endif %}">Characters</a>
-  <a href="{% url 'taletomo:project_locations' project.id %}" class="subnav-link {% if active_tab == 'locations' %}active{% endif %}">Locations</a>
-  <a href="{% url 'taletomo:project_factions' project.id %}" class="subnav-link {% if active_tab == 'factions' %}active{% endif %}">Factions</a>
-  <a href="{% url 'taletomo:project_rules' project.id %}" class="subnav-link {% if active_tab == 'rules' %}active{% endif %}">World Rules</a>
-  <a href="{% url 'taletomo:project_threads' project.id %}" class="subnav-link {% if active_tab == 'threads' %}active{% endif %}">Plot Threads</a>
-  <a href="{% url 'taletomo:project_timeline' project.id %}" class="subnav-link {% if active_tab == 'timeline' %}active{% endif %}">Timeline</a>
-  <a href="{% url 'taletomo:project_versions' project.id %}" class="subnav-link {% if active_tab == 'versions' %}active{% endif %}">Versions</a>
-  <a href="{% url 'taletomo:project_export' project.id %}" class="subnav-link {% if active_tab == 'export' %}active{% endif %}">Export & Backup</a>
+{% if active_tab != 'studio' and project.auto_run_status == 'running' or active_tab != 'studio' and project.auto_run_status == 'paused' or active_tab != 'studio' and project.auto_run_status == 'error' %}
+<div class="autorun-strip is-{{ project.auto_run_status }}" id="subnav-autorun-strip">
+  <div class="autorun-strip-meta">
+    <span class="autorun-dot" aria-hidden="true"></span>
+    {% if project.auto_run_status == 'running' %}
+      <strong style="color:var(--success);">Auto-Run Active</strong>
+      <span>Chapter {{ project.auto_run_current_chapter|default:"1" }} of {{ project.auto_run_target_chapter }}{% if project.auto_run_last_feedback.stage %} · {{ project.auto_run_last_feedback.stage|title }}{% endif %}</span>
+    {% elif project.auto_run_status == 'paused' %}
+      <strong style="color:var(--warning);">Paused — Manual Ready</strong>
+      <span>Target: Chapter {{ project.auto_run_target_chapter }}</span>
+    {% elif project.auto_run_status == 'error' %}
+      <strong style="color:var(--danger);">Auto-Run Needs Attention</strong>
+      <span>{{ project.auto_run_error|truncatechars:80 }}</span>
+    {% endif %}
+  </div>
+  <div class="autorun-strip-actions">
+    <a href="{% url 'taletomo:project_studio' project.id %}" class="btn btn-quiet btn-sm">Open Studio</a>
+    {% if project.auto_run_status == 'running' %}
+      <form method="post" action="{% url 'taletomo:project_autorun_pause' project.id %}" style="margin:0;">
+        {% csrf_token %}
+        <button type="submit" class="btn btn-secondary btn-sm">Pause</button>
+      </form>
+      <form method="post" action="{% url 'taletomo:project_autorun_stop' project.id %}" style="margin:0;">
+        {% csrf_token %}
+        <button type="submit" class="btn btn-secondary btn-sm btn-stop-outline">Stop</button>
+      </form>
+    {% endif %}
+  </div>
 </div>
+{% endif %}

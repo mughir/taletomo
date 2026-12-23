@@ -34,10 +34,11 @@
       </div>
 
       <div class="card-actions">
-        <a href="{% url 'taletomo:project_read' project.id %}" class="btn btn-primary btn-cta">📖 Start Reading <span class="btn-cta-chip" aria-hidden="true">→</span></a>
-        <a href="{% url 'taletomo:project_outline' project.id %}" class="btn btn-secondary">Outline &amp; plan</a>
-        <a href="{% url 'taletomo:project_bible' project.id %}" class="btn btn-secondary">Tomo’s memory (bible)</a>
-        <a href="{% url 'taletomo:project_export' project.id %}" class="btn btn-secondary">Export novel</a>
+        <a href="{% url 'taletomo:project_read' project.id %}" class="btn btn-primary btn-sm btn-cta">Read Novel <span class="btn-cta-chip" aria-hidden="true">→</span></a>
+        <a href="{% url 'taletomo:project_studio' project.id %}" class="btn btn-secondary btn-sm">Agent Studio</a>
+        <a href="{% url 'taletomo:project_outline' project.id %}" class="btn btn-secondary btn-sm">Outline</a>
+        <a href="{% url 'taletomo:project_bible' project.id %}" class="btn btn-secondary btn-sm">Bible</a>
+        <a href="{% url 'taletomo:project_export' project.id %}" class="btn btn-outline btn-sm">Export</a>
       </div>
     </div>
 
@@ -70,7 +71,41 @@
         <div><dt>Tone</dt><dd>{{ project.tone }}</dd></div>
         <div><dt>POV</dt><dd>{{ project.pov }}</dd></div>
         <div><dt>Tense</dt><dd>{{ project.tense }}</dd></div>
+        {% if project.last_read_chapter_number %}
+          <div><dt>Last read</dt><dd>Ch {{ project.last_read_chapter_number }} ({{ project.last_read_scroll_pct }}%)</dd></div>
+        {% endif %}
       </dl>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2>Manage novel</h2>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;">
+        <form method="post" action="{% url 'taletomo:project_manage' project.id %}" style="margin:0;">
+          {% csrf_token %}
+          <input type="hidden" name="action" value="duplicate">
+          <button type="submit" class="btn btn-secondary btn-sm">Duplicate</button>
+        </form>
+        {% if project.status == 'archived' %}
+          <form method="post" action="{% url 'taletomo:project_manage' project.id %}" style="margin:0;">
+            {% csrf_token %}
+            <input type="hidden" name="action" value="unarchive">
+            <button type="submit" class="btn btn-secondary btn-sm">Unarchive</button>
+          </form>
+        {% else %}
+          <form method="post" action="{% url 'taletomo:project_manage' project.id %}" style="margin:0;">
+            {% csrf_token %}
+            <input type="hidden" name="action" value="archive">
+            <button type="submit" class="btn btn-outline btn-sm">Archive</button>
+          </form>
+        {% endif %}
+        <form method="post" action="{% url 'taletomo:project_manage' project.id %}" onsubmit="return confirm('Delete \'{{ project.title|escapejs }}\'?');" style="margin:0;">
+          {% csrf_token %}
+          <input type="hidden" name="action" value="delete">
+          <button type="submit" class="btn btn-secondary btn-sm btn-stop-outline">Delete</button>
+        </form>
+      </div>
     </div>
   </div>
 </div>

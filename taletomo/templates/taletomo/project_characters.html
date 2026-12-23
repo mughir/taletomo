@@ -13,9 +13,9 @@
 
 <!-- Tab navigation -->
 <div class="tabs-nav" style="display: flex; gap: 10px; margin-bottom: 24px; border-bottom: 1px solid var(--hairline); padding-bottom: 12px;">
-  <button type="button" class="btn btn-sm {% if not request.GET.tab or request.GET.tab == 'cast' %}btn-primary{% else %}btn-secondary{% endif %}" onclick="switchCharTab('cast')">👥 Cast &amp; Profiles ({{ total_characters_count }})</button>
-  <button type="button" class="btn btn-sm {% if request.GET.tab == 'relationships' %}btn-primary{% else %}btn-secondary{% endif %}" onclick="switchCharTab('relationships')">🔗 Relationships ({{ relationships.count }})</button>
-  <button type="button" class="btn btn-sm {% if request.GET.tab == 'tracker' %}btn-primary{% else %}btn-secondary{% endif %}" onclick="switchCharTab('tracker')">📊 Scene &amp; POV Tracker</button>
+  <button type="button" class="btn btn-sm {% if not request.GET.tab or request.GET.tab == 'cast' %}btn-primary{% else %}btn-secondary{% endif %}" onclick="switchCharTab('cast')">Cast &amp; Profiles ({{ total_characters_count }})</button>
+  <button type="button" class="btn btn-sm {% if request.GET.tab == 'relationships' %}btn-primary{% else %}btn-secondary{% endif %}" onclick="switchCharTab('relationships')">Relationships ({{ relationships.count }})</button>
+  <button type="button" class="btn btn-sm {% if request.GET.tab == 'tracker' %}btn-primary{% else %}btn-secondary{% endif %}" onclick="switchCharTab('tracker')">Scene &amp; POV Tracker</button>
 </div>
 
 <!-- SECTION 1: CAST & PROFILES -->
@@ -66,10 +66,10 @@
                     {% endif %}
                   </div>
                   <div style="display: flex; gap: 6px;">
-                    <a href="{% url 'taletomo:project_character_edit' project.id char.id %}" class="btn btn-outline btn-sm" style="padding: 4px 8px; font-size: 0.8rem; text-decoration: none;">Edit</a>
+                    <a href="{% url 'taletomo:project_character_edit' project.id char.id %}" class="btn btn-outline btn-sm">Edit</a>
                     <form method="post" action="{% url 'taletomo:project_character_delete' project.id char.id %}" onsubmit="return confirm('Delete character \'{{ char.name|escapejs }}\'? This cannot be undone.');" style="display: inline;">
                       {% csrf_token %}
-                      <button type="submit" class="btn btn-danger btn-sm" style="padding: 4px 8px; font-size: 0.8rem;">Delete</button>
+                      <button type="submit" class="btn btn-secondary btn-sm btn-stop-outline">Delete</button>
                     </form>
                   </div>
                 </div>
