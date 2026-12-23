@@ -1963,19 +1963,25 @@ class AutonomousNovelRunner:
                 detail=plan_decision.get("research_focus", ""),
             )
             try:
+                from django.conf import settings as _dj_settings
+                _prov_type = getattr(getattr(planning_adapter, "config", None), "provider_type", "fake")
+                _enable_web = bool(getattr(_dj_settings, "RESEARCHER_WEB_SEARCH", True)) and _prov_type != "fake"
                 brief = ResearcherAgent.research(
                     project=project,
                     chapter=chapter,
                     focus=plan_decision.get("research_focus", ""),
                     steering_note=project.auto_run_steering_note,
                     adapter=planning_adapter,
+                    web_search=_enable_web,
                 )
                 ResearcherAgent.inject_into_plan(chapter, brief)
                 facts_preview = " | ".join(str(f)[:90] for f in (brief.get("key_facts") or [])[:3])
                 terms_preview = ", ".join(str(t) for t in (brief.get("terminology") or [])[:5])
+                queries = brief.get("search_queries") or []
                 sources = brief.get("sources") or []
+                q_log = f"Searched: {', '.join(repr(q) for q in queries)}" if queries else ""
                 src_log = format_sources_for_log(sources)
-                detail_parts = [p for p in [facts_preview, f"Terms: {terms_preview}" if terms_preview else "", src_log] if p]
+                detail_parts = [p for p in [facts_preview, f"Terms: {terms_preview}" if terms_preview else "", q_log, src_log] if p]
                 cls.log_event(
                     project,
                     "researcher",
