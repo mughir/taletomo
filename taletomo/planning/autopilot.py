@@ -117,8 +117,16 @@ class AutoPilotService:
         )
 
     @staticmethod
-    def start_chapter_generation(project: Project, chapter: Chapter, user) -> GenerationJob:
+    def start_chapter_generation(
+        project: Project,
+        chapter: Chapter,
+        user,
+        dispatch_in_thread: bool = False,
+    ) -> GenerationJob:
         """Prepares contract and dispatches background drafting task."""
+        from django.conf import settings
+        from django.db import close_old_connections
+        import threading
         AutoPilotService.ensure_chapter_contract(chapter)
 
         # Check for existing active job
@@ -154,7 +162,24 @@ class AutoPilotService:
                 stage="Queued for generation",
             )
 
-        transaction.on_commit(lambda: generate_chapter_task.delay(str(job.id)))
+        def _dispatch():
+            if dispatch_in_thread and getattr(settings, "CELERY_ALWAYS_EAGER", False):
+                def _run():
+                    close_old_connections()
+                    try:
+                        generate_chapter_task(str(job.id))
+                    finally:
+                        close_old_connections()
+
+                threading.Thread(
+                    target=_run,
+                    name=f"taletomo-draft-{str(job.id)[:8]}",
+                    daemon=True,
+                ).start()
+            else:
+                generate_chapter_task.delay(str(job.id))
+
+        transaction.on_commit(_dispatch)
         return job
 
     @staticmethod

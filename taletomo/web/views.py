@@ -298,7 +298,7 @@ def project_new(request):
             ch1 = project.chapters.filter(chapter_number=1).first()
             if ch1:
                 from taletomo.planning.autopilot import AutoPilotService
-                AutoPilotService.start_chapter_generation(project, ch1, request.user)
+                AutoPilotService.start_chapter_generation(project, ch1, request.user, dispatch_in_thread=True)
                 messages.success(
                     request,
                     f"Welcome to '{project.title}'! Tomo is drafting Chapter 1 so you can start reading immediately.",
