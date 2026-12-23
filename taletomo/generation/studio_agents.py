@@ -351,7 +351,7 @@ class ManagerAgent:
             "Classify into ONE allowlisted intent:\n"
             '- "chat": the author is asking a question, brainstorming, checking your opinion, or making conversation (do NOT mutate steering notes; just talk naturally like a smart co-showrunner!).\n'
             '- "update_settings": author asks to change words/ch, tolerance, quality gate, max revisions, target chapter, or pause interval (set apply_to_all_plans=true if they want existing chapter plans updated too).\n'
-            '- "batch_revise": author asks to expand/tighten/revise/redo a range of existing chapters (set chapter_from, chapter_to, optional target_words_per_chapter, clear instruction, and set steering_text if they asked for a lasting style change like readability/tone for future chapters too). If runner_active=true, do NOT claim to start a new batch — use "chat" to confirm it is already running!\n'
+            '- "batch_revise": author asks to expand/tighten/revise/redo/fix blockers on a chapter or range of existing chapters (set chapter_from, chapter_to, optional target_words_per_chapter, clear instruction, and set steering_text if they asked for a lasting style change like readability/tone for future chapters too). NEVER promise a chapter will be redone/queued in "chat" intent — always use "batch_revise" so the backend actually unlocks and queues it!\n'
             '- "retitle_chapters": author asks to replace generic/untitled chapter titles across chapter_from..chapter_to.\n'
             '- "update_chapter": author asks to rename a single chapter or change its POV/word target.\n'
             '- "control": author asks to "pause", "stop", or "resume" auto-run.\n'
@@ -447,10 +447,15 @@ class ManagerAgent:
                 project.save()
             updated_plans = 0
             if cmd.apply_to_all_plans and (cmd.target_words_per_chapter is not None or cmd.tolerance_percent is not None):
-                updated_plans = ChapterPlan.objects.filter(chapter__project=project).update(
-                    target_words=project.target_words_per_chapter,
-                    tolerance_percent=project.tolerance_percent,
-                )
+                for pl in ChapterPlan.objects.filter(chapter__project=project):
+                    pl.target_words = project.target_words_per_chapter
+                    pl.tolerance_percent = project.tolerance_percent
+                    pl.continuity_requirements = [
+                        r for r in (pl.continuity_requirements or [])
+                        if not re.search(r"\b(?:around|target)\s+\d{3,5}\s+words\b", str(r), re.IGNORECASE)
+                    ]
+                    pl.save(update_fields=["target_words", "tolerance_percent", "continuity_requirements", "updated_at"])
+                    updated_plans += 1
                 changed.append(f"updated {updated_plans} chapter plan(s)")
             action_taken = "settings_updated"
             reply = reply or (f"Updated: {', '.join(changed)}." if changed else "No settings changed.")
@@ -521,9 +526,36 @@ class ManagerAgent:
                         + (f" (target ~{new_tw} words)." if new_tw else ".")
                     )
                 else:
-                    action_taken = "already_running"
-                    # Always override optimistic LLM reply with truthful runtime state
-                    reply = f"That's already running right now ({active_task_desc}). No need to start it again — I'll keep posting progress here as each chapter finishes."
+                    # Unlock requested locked/approved chapters so the active runner picks them up next
+                    unlocked_cnt = Chapter.objects.filter(
+                        project=project,
+                        chapter_number__gte=ch_from,
+                        chapter_number__lte=ch_to,
+                        status__in=[Chapter.Status.LOCKED, Chapter.Status.APPROVED],
+                    ).update(status=Chapter.Status.REVIEW)
+                    if new_tw is not None:
+                        for pl in ChapterPlan.objects.filter(
+                            chapter__project=project,
+                            chapter__chapter_number__gte=ch_from,
+                            chapter__chapter_number__lte=ch_to,
+                        ):
+                            pl.target_words = new_tw
+                            pl.tolerance_percent = project.tolerance_percent
+                            pl.continuity_requirements = [
+                                r for r in (pl.continuity_requirements or [])
+                                if not re.search(r"\b(?:around|target)\s+\d{3,5}\s+words\b", str(r), re.IGNORECASE)
+                            ]
+                            pl.save(update_fields=["target_words", "tolerance_percent", "continuity_requirements", "updated_at"])
+                    if unlocked_cnt > 0:
+                        action_taken = "queued_for_active_runner"
+                        reply = (
+                            f"Can't interrupt the current step ({active_task_desc}), so I unlocked "
+                            f"{unlocked_cnt} chapter(s) (Ch {ch_from}–{ch_to}) and put them at the front of the queue — "
+                            "the runner will pick them up right after the current chapter finishes."
+                        )
+                    else:
+                        action_taken = "already_running"
+                        reply = f"That's already running right now ({active_task_desc}). No need to start it again — I'll keep posting progress here as each chapter finishes."
             else:
                 done = AutonomousNovelRunner.run_batch_revise(
                     project, ch_from, ch_to, instr, user, target_words=new_tw, adapter=adapter
@@ -1157,7 +1189,9 @@ class EditorRevisionAgent:
 
         plan = getattr(chapter, "plan", None)
         target_words = plan.target_words if plan else project.target_words_per_chapter
-        max_tokens = max(2500, BudgetCalculator.estimate_output_tokens(target_words=target_words))
+        actual_words = len((prose or "").split())
+        sized_words = int(max(target_words, actual_words) * 1.35)
+        max_tokens = max(4000, BudgetCalculator.estimate_output_tokens(target_words=sized_words))
 
         findings_text = "\n".join(
             f"- [{f.severity.upper()} / {f.category}] {f.claim} — Fix: {f.suggested_action}"
@@ -1222,6 +1256,14 @@ class EditorRevisionAgent:
         )
         record_agent_usage(project, "editor", resp, chapter_number=chapter.chapter_number, adapter=adapter)
         revised = (resp.content or "").strip()
+        if (resp.raw_metadata or {}).get("finish_reason") == "length":
+            logger.warning(
+                "Editor revision hit max_tokens=%d on Ch %s (got %d words); preserving previous draft to avoid truncation.",
+                max_tokens,
+                chapter.chapter_number,
+                len(revised.split()),
+            )
+            return prose
         return revised if len(revised.split()) >= 50 else prose
 
 

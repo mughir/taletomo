@@ -555,9 +555,10 @@ def project_autorun_start(request, project_id):
     except (TypeError, ValueError):
         threshold = project.auto_run_quality_threshold or 7
     try:
-        max_revs = max(0, min(10, int(request.POST.get("max_revisions") or project.auto_run_max_revisions or 2)))
+        raw_mr = request.POST.get("max_revisions")
+        max_revs = max(0, min(10, int(raw_mr) if raw_mr not in (None, "") else int(project.auto_run_max_revisions)))
     except (TypeError, ValueError):
-        max_revs = project.auto_run_max_revisions or 2
+        max_revs = int(project.auto_run_max_revisions)
     try:
         pause_every = max(0, min(100, int(request.POST.get("pause_every") if request.POST.get("pause_every") not in (None, "") else project.auto_run_pause_every)))
     except (TypeError, ValueError):
@@ -628,7 +629,9 @@ def project_autorun_settings(request, project_id):
     except (TypeError, ValueError):
         pass
     try:
-        project.auto_run_max_revisions = max(0, min(10, int(request.POST.get("max_revisions") or project.auto_run_max_revisions)))
+        raw_mr = request.POST.get("max_revisions")
+        if raw_mr not in (None, ""):
+            project.auto_run_max_revisions = max(0, min(10, int(raw_mr)))
     except (TypeError, ValueError):
         pass
     try:

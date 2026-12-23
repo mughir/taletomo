@@ -603,8 +603,8 @@ class OpenAICompatibleAdapter(BaseProviderAdapter):
             choice = choices[0]
             message = choice.get("message", {})
             content = message.get("content") or ""
+            finish_reason = choice.get("finish_reason")
             if not content.strip():
-                finish_reason = choice.get("finish_reason")
                 if finish_reason == "length" and message.get("reasoning_content"):
                     raise RuntimeError(
                         "Provider exhausted max_tokens on reasoning_content and returned empty content. "
@@ -630,7 +630,7 @@ class OpenAICompatibleAdapter(BaseProviderAdapter):
                 total_tokens=t_tokens,
                 cost_usd=cost,
                 model=selected_model,
-                raw_metadata={"id": data.get("id")},
+                raw_metadata={"id": data.get("id"), "finish_reason": finish_reason},
             )
         except httpx.TimeoutException as e:
             logger.error("Provider request timed out")

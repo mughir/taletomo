@@ -30,9 +30,9 @@ def _project(user, title):
 
 @pytest.mark.django_db
 def test_output_token_budget_tracks_target_words():
-    assert BudgetCalculator.estimate_output_tokens(2200) == 3300
-    assert BudgetCalculator.estimate_output_tokens(500) == 1000  # floor clamp
-    assert BudgetCalculator.estimate_output_tokens(10000) == 15000
+    assert BudgetCalculator.estimate_output_tokens(2200) == 4840
+    assert BudgetCalculator.estimate_output_tokens(500) == 1100
+    assert BudgetCalculator.estimate_output_tokens(10000) == 16000  # clamped at DEFAULT_MAX_OUTPUT_TOKENS
     assert BudgetCalculator.estimate_output_tokens(10000, max_output=8000) == 8000
 
 
@@ -55,7 +55,7 @@ def test_pipeline_uses_word_target_for_output_and_reservation():
     )
 
     expected_output = BudgetCalculator.estimate_output_tokens(chapter.plan.target_words)
-    assert expected_output == 3300  # default 2200-word chapters
+    assert expected_output == 4840  # default 2200-word chapters at 2.2 tok/word
 
     reservation = BudgetReservation.objects.get(job_id=job.id)
     manifest = draft.context_manifest

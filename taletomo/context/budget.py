@@ -18,10 +18,9 @@ class BudgetCalculator:
     PROVIDER_OVERHEAD_DEFAULT = 500
     MIN_OUTPUT_TOKENS = 1000
     DEFAULT_MAX_OUTPUT_TOKENS = 16000
-    # English prose averages roughly 0.67 words per token; size the output
-    # window from the chapter's word target so long chapters are not truncated
-    # and short ones do not over-reserve.
-    TOKENS_PER_WORD = 1.5
+    # Rich dialogue, punctuation, contractions, em-dashes, and non-ASCII terms can
+    # exceed 1.5 tokens/word; reserve generous output headroom to prevent mid-sentence truncation.
+    TOKENS_PER_WORD = 2.2
 
     @classmethod
     def estimate_output_tokens(
