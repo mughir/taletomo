@@ -281,6 +281,62 @@ class ManagerAgent:
             }
 
     @classmethod
+    def handle_stuck_chapter(
+        cls,
+        project: Project,
+        chapter: Chapter,
+        attempt: int,
+        blockers_count: int,
+        score: int,
+        threshold: int,
+        open_findings: List[ContinuityFinding],
+        repeated_phrases: Optional[List[str]] = None,
+        adapter: Optional[BaseProviderAdapter] = None,
+    ) -> Dict[str, Any]:
+        """Watchdog escalation: called whenever the Editor/Reader loop stalls on a chapter."""
+        if adapter is None:
+            adapter = ProviderGateway.get_adapter_with_fallback(user=project.owner, project=project, task="planning")
+        model_name = None
+        if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
+            model_name = adapter.config.get_model_for_task("planning")
+
+        findings_lines = "\n".join(f"- [{f.severity}] {f.claim[:160]}" for f in open_findings[:6]) or "- None."
+        prompt = (
+            "TASK: MANAGER_UNSTICK_CHAPTER\n"
+            f"Novel: {project.title} | Chapter {chapter.chapter_number}: {chapter.title or 'Untitled'}\n"
+            f"Stall info: revision pass {attempt}, blockers={blockers_count}, score={score}/{threshold}\n"
+            f"Repeated phrases: {', '.join(repeated_phrases or []) or 'None'}\n"
+            f"Open findings:\n{findings_lines}\n\n"
+            "The Editor/Reader loop is STUCK making no progress. As Managing Editor, break the stalemate.\n"
+            "Return ONLY valid JSON:\n"
+            '{"approve": false, "target_score": <int 1-10>, "rationale": "<why it is stuck>", '
+            '"upgrade_directive": "<radical concrete fix to break the loop — e.g. rewrite ending completely, drop conflicting beat, trim to target>"}'
+        )
+        try:
+            validated, _ = _generate_validated_json(
+                adapter=adapter,
+                prompt=prompt,
+                system_prompt="You are a decisive Managing Editor unblocking a stalled revision loop. Respond with valid JSON only.",
+                schema_cls=_ManagerQASchema,
+                model=model_name,
+                max_tokens=360,
+                temperature=0.3,
+                retries=1,
+                usage_ctx={"project": project, "role": "manager", "chapter_number": chapter.chapter_number},
+            )
+            return {
+                "rationale": validated.rationale.strip() or f"Stalled after {attempt} revision passes.",
+                "directive": validated.upgrade_directive.strip()
+                or "Fix the exact open continuity blockers directly, ensure the chapter ends on a complete sentence, and land inside target word count.",
+            }
+        except Exception as exc:
+            logger.warning("Manager unstick fallback for ch %s: %s", chapter.chapter_number, exc)
+            return {
+                "rationale": f"Stalled after {attempt} revision passes (blockers={blockers_count}, score={score}/{threshold}).",
+                "directive": "Prioritize resolving every open blocker verbatim and finishing the final scene cleanly on a complete sentence.",
+            }
+
+    @classmethod
     def handle_author_command(
         cls,
         project: Project,
@@ -2135,6 +2191,12 @@ class AutonomousNovelRunner:
         run_editor = "editor" in steps
         run_reader = "reader" in steps
         manager_vetoes = 0
+        qa_approved = False
+        prev_blockers: Optional[int] = None
+        prev_score: Optional[int] = None
+        stalled_passes = 0
+        escalations = 0
+        max_escalations = 3
 
         attempt = 0
         while (run_editor or run_reader):
@@ -2204,13 +2266,77 @@ class AutonomousNovelRunner:
 
             if not run_editor:
                 break
-            score_below_gate = critique.get("score", threshold) < threshold
+            cur_score = int(critique.get("score", threshold))
+            score_below_gate = cur_score < threshold
             needs_revision = score_below_gate or (blockers_count > 0)
             limit_reached = (not unlimited_revs) and (attempt >= max_revs)
 
-            # Executive Final QA: even if Reader met the gate (e.g. 8/10), Manager can push for 9/10!
+            # Stuck-chapter watchdog: pester Manager if loop makes no progress for 2 consecutive passes
+            if attempt > 0 and needs_revision:
+                no_blocker_progress = (prev_blockers is not None and blockers_count > 0 and blockers_count >= prev_blockers)
+                no_score_progress = (prev_score is not None and score_below_gate and cur_score <= prev_score)
+                if no_blocker_progress or no_score_progress:
+                    stalled_passes += 1
+                else:
+                    stalled_passes = 0
+            else:
+                stalled_passes = 0
+            prev_blockers = blockers_count
+            prev_score = cur_score
+
+            if stalled_passes >= 2 and not limit_reached and not cls._should_stop(project.id):
+                if escalations >= max_escalations:
+                    cls.log_event(
+                        project,
+                        "manager",
+                        f"Ch {chapter.chapter_number} remained stuck after {escalations} Manager escalations — holding in REVIEW for author input.",
+                        chapter_number=chapter.chapter_number,
+                    )
+                    break
+                escalations += 1
+                stalled_passes = 0
+                cls.log_event(
+                    project,
+                    "system",
+                    f"Escalating stuck Ch {chapter.chapter_number} to Manager (pass {attempt}, escalation {escalations}/{max_escalations}).",
+                    chapter_number=chapter.chapter_number,
+                    detail=f"Blockers: {blockers_count}, Score: {cur_score}/{threshold}",
+                )
+                rescue = ManagerAgent.handle_stuck_chapter(
+                    project=project,
+                    chapter=chapter,
+                    attempt=attempt,
+                    blockers_count=blockers_count,
+                    score=cur_score,
+                    threshold=threshold,
+                    open_findings=open_findings,
+                    repeated_phrases=repeated_phrases,
+                    adapter=planning_adapter,
+                )
+                cls.log_event(
+                    project,
+                    "manager",
+                    f"Intervention on stuck Ch {chapter.chapter_number}: {rescue['rationale']}",
+                    chapter_number=chapter.chapter_number,
+                    detail=rescue["directive"],
+                )
+                critique = {
+                    **critique,
+                    "revision_instructions": f"[MANAGER ESCALATION] {rescue['directive']}",
+                }
+
+            # Executive Final QA: required gate before committing/locking any chapter!
             qa_decision = None
-            if not needs_revision and not limit_reached and manager_vetoes < 2 and not cls._should_stop(project.id):
+            if not needs_revision and not cls._should_stop(project.id):
+                if manager_vetoes >= 2:
+                    qa_approved = (blockers_count == 0)
+                    cls.log_event(
+                        project,
+                        "manager",
+                        f"Final QA APPROVED Chapter {chapter.chapter_number} after {manager_vetoes} polish pass(es) (Reader {critique.get('score', '-')}/10).",
+                        chapter_number=chapter.chapter_number,
+                    )
+                    break
                 qa_decision = ManagerAgent.final_qa(
                     project=project,
                     chapter=chapter,
@@ -2223,7 +2349,20 @@ class AutonomousNovelRunner:
                     voice_warnings=voice_warnings,
                     adapter=planning_adapter,
                 )
-                if qa_decision["approve"]:
+                if qa_decision["approve"] and blockers_count == 0:
+                    qa_approved = True
+                    if is_generic_chapter_title(chapter.title):
+                        try:
+                            new_title = cls.ensure_chapter_title(chapter, draft.prose_content, adapter=extraction_adapter)
+                            if not is_generic_chapter_title(new_title):
+                                cls.log_event(
+                                    project,
+                                    "architect",
+                                    f"Titled Chapter {chapter.chapter_number}: “{new_title}” before Final QA sign-off.",
+                                    chapter_number=chapter.chapter_number,
+                                )
+                        except Exception as exc:
+                            logger.warning("Pre-QA auto-titling failed for ch %s: %s", chapter.chapter_number, exc)
                     cls.log_event(
                         project,
                         "manager",
@@ -2327,22 +2466,26 @@ class AutonomousNovelRunner:
         project.auto_run_last_feedback = feedback
         project.save(update_fields=["auto_run_last_feedback", "updated_at"])
 
-        # Log any remaining blocker clearly, then keep running instead of auto-pausing
-        if blockers_count > 0:
-            cls.log_event(
-                project,
-                "system",
-                f"Ch {chapter.chapter_number} hit revision limit with {blockers_count} blocker(s) still open — continuing without pause.",
-                chapter_number=chapter.chapter_number,
-                detail="You can use Revise Earlier Chapter later if you want to polish it.",
-            )
-
-        # Commit canon, update Story Ledger / entities & carry forward reader feedback unless stopped
+        # Hard Manager Final QA gate: NEVER commit/lock a chapter without Manager QA approval!
+        held_for_qa = False
         if not cls._should_stop(project.id):
             chapter.active_draft_id = draft.id
-            chapter.save(update_fields=["active_draft_id", "updated_at"])
-            cls.cleanup_superseded_findings(chapter, draft.id)
-            AutoPilotService.auto_advance_chapter(project, chapter, user)
+            if not qa_approved or blockers_count > 0:
+                held_for_qa = True
+                chapter.status = Chapter.Status.REVIEW
+                chapter.save(update_fields=["active_draft_id", "status", "updated_at"])
+                cls.cleanup_superseded_findings(chapter, draft.id)
+                cls.log_event(
+                    project,
+                    "manager",
+                    f"Held Ch {chapter.chapter_number} in REVIEW — cannot commit/lock without Manager Final QA approval ({blockers_count} blocker(s), Reader {critique.get('score', '-')}/10).",
+                    chapter_number=chapter.chapter_number,
+                    detail="Draft is preserved safely. Revise or review it manually before committing.",
+                )
+            else:
+                chapter.save(update_fields=["active_draft_id", "updated_at"])
+                cls.cleanup_superseded_findings(chapter, draft.id)
+                AutoPilotService.auto_advance_chapter(project, chapter, user)
             cls._carry_lesson_forward(project, chapter.chapter_number, critique.get("next_chapter_note", ""))
             try:
                 cls.maybe_update_arc_summary(project=project, chapter_number=chapter.chapter_number, adapter=extraction_adapter)
@@ -2385,7 +2528,7 @@ class AutonomousNovelRunner:
                     chapter_number=chapter.chapter_number,
                 )
 
-        return feedback
+        return {**feedback, "qa_approved": qa_approved, "held": held_for_qa}
 
     @classmethod
     def scan_revision_ripple(
@@ -2642,6 +2785,19 @@ class AutonomousNovelRunner:
             chapter_number=chapter_number,
             detail="Previous version preserved in Versions/Compare.",
         )
+        if is_generic_chapter_title(chapter.title):
+            try:
+                new_title = cls.ensure_chapter_title(chapter, revised_prose, adapter=adapter)
+                if not is_generic_chapter_title(new_title):
+                    cls.log_event(
+                        project,
+                        "architect",
+                        f"Titled Chapter {chapter_number}: “{new_title}”.",
+                        chapter_number=chapter_number,
+                    )
+            except Exception as exc:
+                logger.warning("Auto-titling failed during revision of ch %s: %s", chapter_number, exc)
+
         cls.log_event(
             project,
             "reader",
@@ -2837,6 +2993,7 @@ class AutonomousNovelRunner:
         pause_every = int(project.auto_run_pause_every or 0)
         completed_this_run = 0
         consecutive_errors = 0
+        held_chapter_ids = set()
 
         # Expand project target_chapters if user asked to auto-run past current target
         if target > project.target_chapters:
@@ -2871,13 +3028,14 @@ class AutonomousNovelRunner:
                     cls.log_event(project, "system", project.auto_run_error)
                     return
 
-            # Find next chapter that is not yet locked/approved
+            # Find next chapter that is not yet locked/approved (and not held in this run)
             next_ch = (
                 Chapter.objects.filter(
                     project=project,
                     chapter_number__lte=target,
                 )
                 .exclude(status__in=[Chapter.Status.LOCKED, Chapter.Status.APPROVED])
+                .exclude(id__in=held_chapter_ids)
                 .order_by("chapter_number")
                 .first()
             )
@@ -2903,7 +3061,9 @@ class AutonomousNovelRunner:
                 return
 
             try:
-                cls.run_chapter_cycle(project=project, chapter=next_ch, user=user)
+                res = cls.run_chapter_cycle(project=project, chapter=next_ch, user=user)
+                if isinstance(res, dict) and res.get("held"):
+                    held_chapter_ids.add(next_ch.id)
                 consecutive_errors = 0
                 completed_this_run += 1
             except Exception as exc:

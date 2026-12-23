@@ -1576,3 +1576,80 @@ def test_manager_handle_author_command_routes_actions():
     assert "batch revise Ch 1–16" in r6["reply"]
     project.refresh_from_db()
     assert "Lighter punchier Chinese light novel style" in project.auto_run_steering_note
+
+
+@pytest.mark.django_db
+def test_qa_approval_gate_blocks_commit_and_stuck_escalates_to_manager():
+    from taletomo.generation.models import DraftArtifact, DraftStatus
+    from taletomo.generation.studio_agents import AutonomousNovelRunner
+    from taletomo.planning.models import AgentLog, Chapter, Project
+    from taletomo.providers.adapters import ProviderResponse
+
+    user = get_user_model().objects.create_user(username="qa_gate_u", password="pw")
+    project = PlanningService.create_project_with_scaffold(
+        owner=user, title="QA Gate Test", premise="Test", target_chapters=2
+    )
+    project.auto_run_status = Project.AutoRunStatus.RUNNING
+    project.auto_run_stop_requested = False
+    project.auto_run_quality_threshold = 8
+    project.auto_run_max_revisions = 4
+    project.save()
+
+    ch1 = Chapter.objects.get(project=project, chapter_number=1)
+    ch1.title = "Opening Scene"
+    ch1.status = Chapter.Status.REVIEW
+    d1 = DraftArtifact.objects.create(
+        chapter=ch1,
+        version_number=1,
+        prose_content=" ".join(["Quiet tension filled the room."] * 25),
+        word_count=125,
+        status=DraftStatus.UNDER_REVIEW,
+    )
+    ch1.active_draft_id = d1.id
+    ch1.current_word_count = 125
+    ch1.save()
+
+    calls = {"unstick": 0, "rev": 0}
+
+    class _StuckAdapter:
+        def __init__(self):
+            self.config = type("Cfg", (), {"name": "S", "provider_type": "fake", "get_model_for_task": lambda *a: "m"})()
+
+        def generate_text(self, prompt="", **kwargs):
+            if "MANAGER_ORCHESTRATE_CHAPTER" in prompt:
+                return ProviderResponse(
+                    content='{"rationale": "Edit & review.", "steps": ["editor", "reader"]}',
+                    model="m",
+                )
+            if "READER_CRITIC_REVIEW" in prompt:
+                return ProviderResponse(
+                    content='{"score": 5, "hook_strength": 5, "pacing": 5, "emotional_payoff": 5, "readability": 6, "strengths": [], "weaknesses": ["Flat ending"], "revision_instructions": "Fix ending.", "next_chapter_note": ""}',
+                    model="m",
+                )
+            if "MANAGER_UNSTICK_CHAPTER" in prompt:
+                calls["unstick"] += 1
+                return ProviderResponse(
+                    content='{"approve": false, "target_score": 8, "rationale": "Score stuck at 5/10.", "upgrade_directive": "Rewrite the ending with a sharp reversal."}',
+                    model="m",
+                )
+            if "EDITOR_REVISE_CHAPTER" in prompt:
+                calls["rev"] += 1
+                return ProviderResponse(
+                    content=" ".join([f"Revised tension v{calls['rev']} filled the room."] * 25),
+                    model="m",
+                )
+            return ProviderResponse(content='{"findings": []}', model="m")
+
+    res = AutonomousNovelRunner.run_chapter_cycle(project, ch1, user, adapter=_StuckAdapter())
+    ch1.refresh_from_db()
+
+    # 1. Manager watchdog WAS escalated to!
+    assert calls["unstick"] >= 1
+    assert AgentLog.objects.filter(project=project, role="system", message__icontains="Escalating stuck Ch 1 to Manager").exists()
+    assert AgentLog.objects.filter(project=project, role="manager", message__icontains="Intervention on stuck Ch 1").exists()
+
+    # 2. Chapter MUST NOT be committed/locked without Manager Final QA approval!
+    assert res["qa_approved"] is False
+    assert res["held"] is True
+    assert ch1.status == Chapter.Status.REVIEW
+    assert AgentLog.objects.filter(project=project, role="manager", message__icontains="cannot commit/lock without Manager Final QA approval").exists()
