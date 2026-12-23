@@ -461,3 +461,62 @@ def test_manager_and_researcher_agents_produce_validated_output():
     ResearcherAgent.inject_into_plan(ch, brief)
     plan.refresh_from_db()
     assert any(str(r).startswith("Research Brief:") for r in plan.continuity_requirements)
+
+
+@pytest.mark.django_db
+def test_manager_final_qa_can_push_8_to_9_and_approve():
+    from taletomo.generation.studio_agents import ManagerAgent
+
+    user = get_user_model().objects.create_user(username="studio_test_15", password="pw")
+    project = PlanningService.create_project_with_scaffold(
+        owner=user, title="QA Test", premise="Test", target_chapters=2
+    )
+    ch = project.chapters.order_by("chapter_number").first()
+
+    # Even when Reader gives 8/10 (meets threshold=8), Manager can veto aiming for 9/10
+    adapter = _SequenceAdapter([
+        json.dumps({
+            "approve": False,
+            "target_score": 9,
+            "rationale": "Strong chapter, but the ending hook can hit harder.",
+            "upgrade_directive": "Cut the last summary line and end on dialogue.",
+        }),
+        json.dumps({
+            "approve": True,
+            "target_score": 9,
+            "rationale": "Ending now lands cleanly.",
+            "upgrade_directive": "",
+        }),
+    ])
+    critique = {"score": 8, "hook_strength": 7, "pacing": 8, "emotional_payoff": 8, "weaknesses": ["Soft ending"]}
+    d1 = ManagerAgent.final_qa(project, ch, "Prose.", critique, threshold=8, blockers_count=0, warnings_count=0, adapter=adapter)
+    assert d1["approve"] is False
+    assert d1["target_score"] == 9
+    assert "dialogue" in d1["upgrade_directive"]
+
+    d2 = ManagerAgent.final_qa(project, ch, "Sharper prose.", critique, threshold=8, blockers_count=0, warnings_count=0, adapter=adapter)
+    assert d2["approve"] is True
+
+
+@pytest.mark.django_db
+def test_security_open_redirect_blocked_and_dotted_key_redacted():
+    from taletomo.core.crypto import redact_secrets
+
+    sample = "Error with key 0123456789abcdef0123456789abcdef.AbCdEfGhIjKlMnOp"
+    redacted = redact_secrets(sample)
+    assert "0123456789abcdef0123456789abcdef" not in redacted
+    assert "[REDACTED_API_KEY]" in redacted
+
+    user = get_user_model().objects.create_user(username="studio_test_16", password="pw")
+    project = PlanningService.create_project_with_scaffold(
+        owner=user, title="Redirect Sec Test", premise="Test", target_chapters=2
+    )
+    client = Client()
+    client.force_login(user)
+    resp = client.post(
+        reverse("taletomo:project_autorun_stop", args=[project.id]),
+        {"next": "https://evil.example/phish"},
+    )
+    assert resp.status_code == 302
+    assert "evil.example" not in resp["Location"]
+    assert f"/projects/{project.id}/studio/" in resp["Location"]

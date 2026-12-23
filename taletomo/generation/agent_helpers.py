@@ -216,6 +216,13 @@ class _ResearchBriefSchema(BaseModel):
     avoid_anachronisms: List[str] = Field(default_factory=list)
 
 
+class _ManagerQASchema(BaseModel):
+    approve: bool = True
+    target_score: int = 8
+    rationale: str = ""
+    upgrade_directive: str = ""
+
+
 def _generate_validated_json(
     adapter: BaseProviderAdapter,
     prompt: str,

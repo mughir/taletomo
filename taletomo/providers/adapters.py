@@ -472,7 +472,7 @@ class OpenAICompatibleAdapter(BaseProviderAdapter):
         model_name = model or self.config.get_model_for_task("embedding")
         payload = {"input": text, "model": model_name}
         try:
-            with httpx.Client(timeout=30.0, transport=self._transport) as client:
+            with httpx.Client(timeout=30.0, transport=self._transport, follow_redirects=False) as client:
                 resp = client.post(url, headers=self._get_headers(), json=payload)
                 if resp.status_code == 200:
                     data = resp.json()
@@ -485,7 +485,7 @@ class OpenAICompatibleAdapter(BaseProviderAdapter):
         validate_provider_endpoint(self.config.endpoint_url, self.allowlist)
         url = f"{self.config.endpoint_url.rstrip('/')}/models"
         try:
-            with httpx.Client(timeout=10.0) as client:
+            with httpx.Client(timeout=10.0, follow_redirects=False) as client:
                 resp = client.get(url, headers=self._get_headers())
                 if resp.status_code == 200:
                     data = resp.json()
@@ -538,7 +538,7 @@ class OpenAICompatibleAdapter(BaseProviderAdapter):
             # TimeoutError and stay billing-unknown.
             for attempt_index in range(2):
                 try:
-                    with httpx.Client(timeout=120.0, transport=self._transport) as client:
+                    with httpx.Client(timeout=120.0, transport=self._transport, follow_redirects=False) as client:
                         response = client.post(url, headers=self._get_headers(), json=payload)
                 except (httpx.ConnectError, httpx.ConnectTimeout) as e:
                     if attempt_index == 0:

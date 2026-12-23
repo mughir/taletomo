@@ -89,7 +89,8 @@ def redact_secrets(text: str, known_secrets: list = None) -> str:
             if sec and len(sec) >= 6 and sec in output:
                 output = output.replace(sec, "[REDACTED_SECRET]")
 
-    # Common API key patterns
+    # Common API key patterns (including dotted provider keys like Z.ai)
     output = re.sub(r"sk-[a-zA-Z0-9_\-]{20,}", "[REDACTED_API_KEY]", output)
+    output = re.sub(r"\b[0-9a-f]{24,}\.[A-Za-z0-9_\-]{12,}\b", "[REDACTED_API_KEY]", output)
     output = re.sub(r"Bearer\s+[a-zA-Z0-9_\-\.]{20,}", "Bearer [REDACTED_BEARER]", output)
     return output

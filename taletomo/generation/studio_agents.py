@@ -20,6 +20,7 @@ from taletomo.generation.agent_helpers import (
     _ArchitectPlanSchema,
     _LedgerSchema,
     _ManagerPlanSchema,
+    _ManagerQASchema,
     _ResearchBriefSchema,
     _ScenePlanSchema,
     _WorldStewardSchema,
@@ -169,6 +170,87 @@ class ManagerAgent:
                 "steps": cls.sanitize_steps(default_steps, needs_writer=not has_draft, needs_architect=needs_architect),
                 "rationale": f"Fallback workflow used ({exc}).",
                 "research_focus": f"{project.genre} realism for {setting[:100]}",
+            }
+
+    @classmethod
+    def final_qa(
+        cls,
+        project: Project,
+        chapter: Chapter,
+        prose: str,
+        reader_critique: Dict[str, Any],
+        threshold: int,
+        blockers_count: int,
+        warnings_count: int,
+        repeated_phrases: Optional[List[str]] = None,
+        voice_warnings: Optional[List[str]] = None,
+        adapter: Optional[BaseProviderAdapter] = None,
+    ) -> Dict[str, Any]:
+        """Executive Final QA: decides whether a chapter is genuinely ready or can be pushed higher (e.g. 8 -> 9)."""
+        if blockers_count > 0:
+            return {
+                "approve": False,
+                "target_score": max(threshold, 9),
+                "rationale": f"{blockers_count} continuity blocker(s) remain open.",
+                "upgrade_directive": "Resolve every open continuity blocker before sign-off.",
+            }
+        reader_score = int(reader_critique.get("score") or threshold)
+        if adapter is None:
+            adapter = ProviderGateway.get_adapter(user=project.owner, project=project)
+
+        model_name = None
+        if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
+            model_name = adapter.config.get_model_for_task("planning")
+
+        prompt = (
+            "TASK: MANAGER_FINAL_QA\n"
+            f"Novel: {project.title} | Genre: {project.genre} | Tone: {project.tone}\n"
+            f"Chapter {chapter.chapter_number}: {chapter.title or 'Untitled'}\n"
+            f"Configured quality threshold: {threshold}/10\n"
+            f"Reader score: {reader_score}/10 (hook {reader_critique.get('hook_strength', '-')}, "
+            f"pacing {reader_critique.get('pacing', '-')}, payoff {reader_critique.get('emotional_payoff', '-')})\n"
+            f"Reader weaknesses: {'; '.join(reader_critique.get('weaknesses') or []) or 'None'}\n"
+            f"Editor warnings: {warnings_count} | Repeated phrases: {', '.join(repeated_phrases or []) or 'None'} | "
+            f"Voice/POV flags: {'; '.join(voice_warnings or []) or 'None'}\n"
+            f"Author Direction: {(project.auto_run_steering_note or '').strip()[:260] or 'None'}\n\n"
+            "EXCERPT (opening + ending):\n"
+            f"{(prose or '')[:900]}\n...\n{(prose or '')[-900:]}\n\n"
+            "As Managing Showrunner, decide final sign-off. Even if Reader met the threshold (e.g. 8/10), "
+            "you MAY reject once with a razor-sharp upgrade_directive if a concrete polish can realistically lift it higher (e.g. 9/10). "
+            "If the chapter is genuinely strong and ready, approve it.\n"
+            "Return ONLY valid JSON:\n"
+            '{"approve": true|false, "target_score": <int 1-10>, "rationale": "<1 sentence>", "upgrade_directive": "<specific polish if approve=false>"}'
+        )
+
+        try:
+            validated, _ = _generate_validated_json(
+                adapter=adapter,
+                prompt=prompt,
+                system_prompt=(
+                    "You are a demanding but fair Managing Showrunner performing Final QA sign-off. "
+                    "Be decisive: only push back when a specific edit will noticeably raise quality. "
+                    "Respond with valid JSON only."
+                ),
+                schema_cls=_ManagerQASchema,
+                model=model_name,
+                max_tokens=360,
+                temperature=0.2,
+                retries=1,
+            )
+            return {
+                "approve": bool(validated.approve),
+                "target_score": max(1, min(10, int(validated.target_score or threshold))),
+                "rationale": validated.rationale.strip() or ("Approved." if validated.approve else "Can be elevated further."),
+                "upgrade_directive": validated.upgrade_directive.strip(),
+            }
+        except Exception as exc:
+            logger.warning("Manager final QA fallback for ch %s: %s", chapter.chapter_number, exc)
+            approved = reader_score >= threshold and blockers_count == 0
+            return {
+                "approve": approved,
+                "target_score": threshold,
+                "rationale": f"Fallback sign-off based on Reader {reader_score}/{threshold}.",
+                "upgrade_directive": "" if approved else str(reader_critique.get("revision_instructions") or ""),
             }
 
 
@@ -1293,6 +1375,7 @@ class AutonomousNovelRunner:
         warnings_count = 0
         run_editor = "editor" in steps
         run_reader = "reader" in steps
+        manager_vetoes = 0
 
         attempt = 0
         while (run_editor or run_reader):
@@ -1354,8 +1437,48 @@ class AutonomousNovelRunner:
 
             if not run_editor:
                 break
-            needs_revision = (critique.get("score", threshold) < threshold) or (blockers_count > 0)
+            score_below_gate = critique.get("score", threshold) < threshold
+            needs_revision = score_below_gate or (blockers_count > 0)
             limit_reached = (not unlimited_revs) and (attempt >= max_revs)
+
+            # Executive Final QA: even if Reader met the gate (e.g. 8/10), Manager can push for 9/10!
+            qa_decision = None
+            if not needs_revision and not limit_reached and manager_vetoes < 2 and not cls._should_stop(project.id):
+                qa_decision = ManagerAgent.final_qa(
+                    project=project,
+                    chapter=chapter,
+                    prose=draft.prose_content,
+                    reader_critique=critique,
+                    threshold=threshold,
+                    blockers_count=blockers_count,
+                    warnings_count=warnings_count,
+                    repeated_phrases=repeated_phrases,
+                    voice_warnings=voice_warnings,
+                    adapter=adapter,
+                )
+                if qa_decision["approve"]:
+                    cls.log_event(
+                        project,
+                        "manager",
+                        f"Final QA APPROVED Chapter {chapter.chapter_number} (Reader {critique.get('score', '-')}/10).",
+                        chapter_number=chapter.chapter_number,
+                        detail=qa_decision["rationale"],
+                    )
+                else:
+                    manager_vetoes += 1
+                    needs_revision = True
+                    critique = {
+                        **critique,
+                        "revision_instructions": qa_decision["upgrade_directive"] or critique.get("revision_instructions", ""),
+                    }
+                    cls.log_event(
+                        project,
+                        "manager",
+                        f"Final QA PUSH BACK (aiming {qa_decision['target_score']}/10, veto {manager_vetoes}/2).",
+                        chapter_number=chapter.chapter_number,
+                        detail=f"{qa_decision['rationale']} — Directive: {qa_decision['upgrade_directive']}",
+                    )
+
             if not needs_revision or limit_reached or cls._should_stop(project.id):
                 break
 

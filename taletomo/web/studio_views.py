@@ -8,12 +8,25 @@ from django.contrib.auth.decorators import login_required
 from django.db.models import Sum
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST
 
 from taletomo.consistency.models import FindingStatus
 from taletomo.generation.models import GenerationJob
 from taletomo.generation.studio_agents import AutonomousNovelRunner
 from taletomo.planning.models import AgentLog, Chapter, Project
+
+
+def _safe_studio_redirect(request, project_id):
+    """Prevents open redirects from user-supplied `next` POST parameters."""
+    next_url = (request.POST.get("next") or "").strip()
+    if next_url and url_has_allowed_host_and_scheme(
+        url=next_url,
+        allowed_hosts={request.get_host()},
+        require_https=request.is_secure(),
+    ):
+        return redirect(next_url)
+    return redirect("taletomo:project_studio", project_id=project_id)
 
 
 def _studio_telemetry(project):
@@ -114,7 +127,7 @@ def project_autorun_start(request, project_id):
     ok, reason = AutonomousNovelRunner.preflight_check(project, request.user)
     if not ok:
         messages.error(request, f"Cannot start Auto-Run: {reason}")
-        return redirect(request.POST.get("next") or "taletomo:project_studio", project_id=project.id)
+        return _safe_studio_redirect(request, project.id)
 
     started = AutonomousNovelRunner.start_background(project, request.user)
     if started:
@@ -124,7 +137,7 @@ def project_autorun_start(request, project_id):
         )
     else:
         messages.info(request, "Auto-Run is already active for this novel.")
-    return redirect(request.POST.get("next") or "taletomo:project_studio", project_id=project.id)
+    return _safe_studio_redirect(request, project.id)
 
 
 @login_required
@@ -133,7 +146,7 @@ def project_autorun_pause(request, project_id):
     project = get_object_or_404(Project, id=project_id, owner=request.user)
     AutonomousNovelRunner.request_pause(project)
     messages.info(request, "Auto-Run paused. The current step will stop cleanly so you can edit or steer.")
-    return redirect(request.POST.get("next") or "taletomo:project_studio", project_id=project.id)
+    return _safe_studio_redirect(request, project.id)
 
 
 @login_required
@@ -142,7 +155,7 @@ def project_autorun_stop(request, project_id):
     project = get_object_or_404(Project, id=project_id, owner=request.user)
     AutonomousNovelRunner.request_stop(project)
     messages.warning(request, "Auto-Run stopped. You are in full manual mode.")
-    return redirect(request.POST.get("next") or "taletomo:project_studio", project_id=project.id)
+    return _safe_studio_redirect(request, project.id)
 
 
 @login_required
