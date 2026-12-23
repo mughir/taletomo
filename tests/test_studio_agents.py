@@ -1554,4 +1554,25 @@ def test_manager_handle_author_command_routes_actions():
     assert project.auto_run_steering_note == prev_steering
     latest_mgr = AgentLog.objects.filter(project=project, role="manager").order_by("-created_at", "-id").first()
     assert latest_mgr.detail == ""
+    assert latest_mgr.chapter_number is None
     assert AgentLog.objects.filter(project=project, role="manager").count() >= 5
+
+    # 6. Truthfulness guard: already_running overrides optimistic LLM reply
+    from unittest.mock import patch
+    with patch.object(AutonomousNovelRunner, "start_batch_revise", return_value=False), \
+         patch.object(AutonomousNovelRunner, "_is_thread_alive", return_value=True):
+        project.auto_run_last_feedback = {"active_task": "batch revise Ch 1–16 (~1500w)"}
+        project.save(update_fields=["auto_run_last_feedback"])
+        r6 = ManagerAgent.handle_author_command(
+            project,
+            "just start it",
+            user,
+            adapter=_CmdAdapter('{"intent": "batch_revise", "reply": "On it — kicking off now!", "chapter_from": 1, "chapter_to": 16, "steering_text": "Lighter punchier Chinese light novel style"}'),
+            run_async=True,
+        )
+    assert r6["action_taken"] == "already_running"
+    assert "kicking off" not in r6["reply"].lower()
+    assert "already running" in r6["reply"].lower()
+    assert "batch revise Ch 1–16" in r6["reply"]
+    project.refresh_from_db()
+    assert "Lighter punchier Chinese light novel style" in project.auto_run_steering_note

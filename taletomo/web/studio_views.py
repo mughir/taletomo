@@ -765,7 +765,7 @@ def project_autorun_steer(request, project_id):
         project,
         "author",
         msg,
-        chapter_number=project.auto_run_current_chapter or None,
+        chapter_number=None,
     )
     outcome = ManagerAgent.handle_author_command(project, msg, request.user)
     project.refresh_from_db()

@@ -306,6 +306,11 @@ class ManagerAgent:
             .aggregate(mx=models.Max("chapter_number"))["mx"]
             or 0
         )
+        is_runner_alive = AutonomousNovelRunner._is_thread_alive(project.id)
+        active_task_desc = (
+            (project.auto_run_last_feedback or {}).get("active_task")
+            or ("active background runner" if is_runner_alive else "none")
+        )
 
         # Include recent Author <-> Manager chat turns so Manager remembers context like a real partner
         recent_chat_rows = list(
@@ -338,7 +343,7 @@ class ManagerAgent:
             f"max_revisions={project.auto_run_max_revisions} (0=unlimited), "
             f"target_chapter={project.auto_run_target_chapter}, "
             f"pause_every={project.auto_run_pause_every}, "
-            f"status={project.auto_run_status}, highest_drafted_chapter={latest_drafted}\n"
+            f"status={project.auto_run_status}, runner_active={is_runner_alive}, active_task={active_task_desc}, highest_drafted_chapter={latest_drafted}\n"
             f"{fb_line}\n"
             f"{('Current arc: ' + arc_line) if arc_line else ''}\n"
             f"{(chr(10) + 'Recent conversation:' + chr(10) + chat_history + chr(10)) if chat_history else ''}\n"
@@ -346,7 +351,7 @@ class ManagerAgent:
             "Classify into ONE allowlisted intent:\n"
             '- "chat": the author is asking a question, brainstorming, checking your opinion, or making conversation (do NOT mutate steering notes; just talk naturally like a smart co-showrunner!).\n'
             '- "update_settings": author asks to change words/ch, tolerance, quality gate, max revisions, target chapter, or pause interval (set apply_to_all_plans=true if they want existing chapter plans updated too).\n'
-            '- "batch_revise": author asks to expand/tighten/revise/redo a range of existing chapters (set chapter_from, chapter_to, optional target_words_per_chapter, and clear instruction).\n'
+            '- "batch_revise": author asks to expand/tighten/revise/redo a range of existing chapters (set chapter_from, chapter_to, optional target_words_per_chapter, clear instruction, and set steering_text if they asked for a lasting style change like readability/tone for future chapters too). If runner_active=true, do NOT claim to start a new batch — use "chat" to confirm it is already running!\n'
             '- "retitle_chapters": author asks to replace generic/untitled chapter titles across chapter_from..chapter_to.\n'
             '- "update_chapter": author asks to rename a single chapter or change its POV/word target.\n'
             '- "control": author asks to "pause", "stop", or "resume" auto-run.\n'
@@ -407,8 +412,12 @@ class ManagerAgent:
                     action_taken = "resume_blocked"
                 else:
                     started, mode = AutonomousNovelRunner.dispatch_autorun(project, user)
-                    reply = reply or (f"Resumed Auto-Run ({mode})." if started else "Auto-Run is already running.")
-                    action_taken = "resumed" if started else "already_running"
+                    if started:
+                        action_taken = "resumed"
+                        reply = reply or f"Resumed Auto-Run ({mode})."
+                    else:
+                        action_taken = "already_running"
+                        reply = f"Already running ({active_task_desc}). Let me know if you want me to pause or switch tasks."
             else:
                 intent = "steer"
                 action_taken = "steer"
@@ -493,16 +502,28 @@ class ManagerAgent:
             if new_tw is not None:
                 project.target_words_per_chapter = new_tw
                 project.save(update_fields=["target_words_per_chapter", "updated_at"])
+            if cmd.steering_text.strip():
+                current = (project.auto_run_steering_note or "").strip()
+                st = cmd.steering_text.strip()
+                if st not in current:
+                    updated = f"{current}\n- [Style Direction]: {st}" if current else st
+                    project.auto_run_steering_note = updated[-2500:]
+                    project.save(update_fields=["auto_run_steering_note", "updated_at"])
             instr = (cmd.instruction or msg).strip()
             if run_async:
                 started = AutonomousNovelRunner.start_batch_revise(
                     project, ch_from, ch_to, instr, user, target_words=new_tw
                 )
-                action_taken = "batch_revise_queued" if started else "already_running"
-                reply = (
-                    reply or f"Started revising Chapters {ch_from}–{ch_to} in the background"
-                    + (f" (target ~{new_tw} words)." if new_tw else ".")
-                ) if started else "A runner is already active for this novel. Pause it first, then retry."
+                if started:
+                    action_taken = "batch_revise_queued"
+                    reply = (
+                        reply or f"Started revising Chapters {ch_from}–{ch_to} in the background"
+                        + (f" (target ~{new_tw} words)." if new_tw else ".")
+                    )
+                else:
+                    action_taken = "already_running"
+                    # Always override optimistic LLM reply with truthful runtime state
+                    reply = f"That's already running right now ({active_task_desc}). No need to start it again — I'll keep posting progress here as each chapter finishes."
             else:
                 done = AutonomousNovelRunner.run_batch_revise(
                     project, ch_from, ch_to, instr, user, target_words=new_tw, adapter=adapter
@@ -530,7 +551,7 @@ class ManagerAgent:
             project,
             "manager",
             reply,
-            chapter_number=project.auto_run_current_chapter or None,
+            chapter_number=None,
             detail=log_detail,
         )
         return {"intent": intent, "action_taken": action_taken, "reply": reply}
@@ -2419,6 +2440,7 @@ class AutonomousNovelRunner:
         instruction: str,
         user,
         adapter: Optional[BaseProviderAdapter] = None,
+        log_author_request: bool = True,
     ) -> Dict[str, Any]:
         """Retroactively revises an earlier chapter into a new DraftArtifact version without losing history."""
         chapter = Chapter.objects.filter(project=project, chapter_number=chapter_number).first()
@@ -2437,12 +2459,13 @@ class AutonomousNovelRunner:
             adapter = ProviderGateway.get_adapter(user=user, project=project)
 
         clean_instruction = (instruction or "").strip()
-        cls.log_event(
-            project,
-            "author",
-            f"Requested retroactive revision on Chapter {chapter_number}: {clean_instruction or 'Polish and improve quality.'}",
-            chapter_number=chapter_number,
-        )
+        if log_author_request:
+            cls.log_event(
+                project,
+                "author",
+                f"Requested retroactive revision on Chapter {chapter_number}: {clean_instruction or 'Polish and improve quality.'}",
+                chapter_number=chapter_number,
+            )
 
         # Gather existing open continuity findings on the current draft
         open_findings = list(
@@ -2686,6 +2709,7 @@ class AutonomousNovelRunner:
                     instruction=instruction,
                     user=user,
                     adapter=adapter,
+                    log_author_request=False,
                 )
                 if res.get("changed"):
                     revised_count += 1
@@ -2713,11 +2737,14 @@ class AutonomousNovelRunner:
             existing = _ACTIVE_RUNNERS.get(key)
             if existing and existing.is_alive():
                 return False
+            fb = dict(project.auto_run_last_feedback or {})
+            fb["active_task"] = f"batch revise Ch {ch_from}–{ch_to}" + (f" (~{target_words}w)" if target_words else "")
+            project.auto_run_last_feedback = fb
             project.auto_run_status = Project.AutoRunStatus.RUNNING
             project.auto_run_stop_requested = False
             project.auto_run_error = ""
             project.auto_run_heartbeat = timezone.now()
-            project.save(update_fields=["auto_run_status", "auto_run_stop_requested", "auto_run_error", "auto_run_heartbeat", "updated_at"])
+            project.save(update_fields=["auto_run_status", "auto_run_stop_requested", "auto_run_error", "auto_run_heartbeat", "auto_run_last_feedback", "updated_at"])
 
             def _worker():
                 close_old_connections()
@@ -2735,6 +2762,15 @@ class AutonomousNovelRunner:
                     except Exception:
                         pass
                 finally:
+                    try:
+                        p_clear = Project.objects.filter(id=project.id).first()
+                        if p_clear and (p_clear.auto_run_last_feedback or {}).get("active_task"):
+                            fb_c = dict(p_clear.auto_run_last_feedback or {})
+                            fb_c.pop("active_task", None)
+                            p_clear.auto_run_last_feedback = fb_c
+                            p_clear.save(update_fields=["auto_run_last_feedback", "updated_at"])
+                    except Exception:
+                        pass
                     with _RUNNER_LOCK:
                         _ACTIVE_RUNNERS.pop(key, None)
                     close_old_connections()
