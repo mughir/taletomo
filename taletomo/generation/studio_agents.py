@@ -34,8 +34,10 @@ from taletomo.consistency.models import ContinuityFinding, FindingSeverity, Find
 from taletomo.context.budget import BudgetCalculator
 from taletomo.generation.agent_helpers import (
     ALLOWED_AGENT_ROLES,
+    ALLOWED_MANAGER_INTENTS,
     _ArchitectPlanSchema,
     _LedgerSchema,
+    _ManagerCommandSchema,
     _ManagerPlanSchema,
     _ManagerQASchema,
     _ResearchBriefSchema,
@@ -277,6 +279,261 @@ class ManagerAgent:
                 "rationale": f"Fallback sign-off based on Reader {reader_score}/{threshold}.",
                 "upgrade_directive": "" if approved else str(reader_critique.get("revision_instructions") or ""),
             }
+
+    @classmethod
+    def handle_author_command(
+        cls,
+        project: Project,
+        message: str,
+        user,
+        adapter: Optional[BaseProviderAdapter] = None,
+        run_async: bool = True,
+    ) -> Dict[str, Any]:
+        """Interprets plain-English author requests in Studio chat and safely dispatches allowlisted actions."""
+        msg = (message or "").strip()
+        if not msg:
+            return {"intent": "steer", "action_taken": "none", "reply": ""}
+
+        if adapter is None:
+            adapter = ProviderGateway.get_adapter_with_fallback(user=user, project=project, task="planning")
+
+        model_name = None
+        if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
+            model_name = adapter.config.get_model_for_task("planning")
+
+        latest_drafted = (
+            Chapter.objects.filter(project=project, active_draft_id__isnull=False)
+            .aggregate(mx=models.Max("chapter_number"))["mx"]
+            or 0
+        )
+
+        # Include recent Author <-> Manager chat turns so Manager remembers context like a real partner
+        recent_chat_rows = list(
+            AgentLog.objects.filter(project=project, role__in=["author", "manager"])
+            .order_by("-created_at", "-id")[:8]
+        )
+        recent_chat_rows.reverse()
+        chat_history = "\n".join(
+            f"{'Author' if r.role == 'author' else 'Manager'}: {r.message[:260]}"
+            for r in recent_chat_rows
+            if r.message and r.message.strip() != msg
+        )
+        last_fb = project.auto_run_last_feedback or {}
+        fb_line = (
+            f"Latest chapter status: Ch {last_fb.get('chapter_number', '-')}, "
+            f"score {last_fb.get('score', '-')}/10, {last_fb.get('word_count', '-')} words, "
+            f"stage {last_fb.get('stage', 'idle')}."
+            if last_fb.get("chapter_number")
+            else "No chapter drafted yet."
+        )
+        ledger = project.story_ledger or {}
+        arc_line = ledger.get("current_arc") or ""
+
+        prompt = (
+            "TASK: MANAGER_AUTHOR_COMMAND\n"
+            f"Novel: {project.title} | Genre: {project.genre} | Tone: {project.tone}\n"
+            f"Current Settings: target_words_per_chapter={project.target_words_per_chapter}, "
+            f"tolerance_percent={project.tolerance_percent}, "
+            f"quality_gate={project.auto_run_quality_threshold}, "
+            f"max_revisions={project.auto_run_max_revisions} (0=unlimited), "
+            f"target_chapter={project.auto_run_target_chapter}, "
+            f"pause_every={project.auto_run_pause_every}, "
+            f"status={project.auto_run_status}, highest_drafted_chapter={latest_drafted}\n"
+            f"{fb_line}\n"
+            f"{('Current arc: ' + arc_line) if arc_line else ''}\n"
+            f"{(chr(10) + 'Recent conversation:' + chr(10) + chat_history + chr(10)) if chat_history else ''}\n"
+            f"Author just said: {msg}\n\n"
+            "Classify into ONE allowlisted intent:\n"
+            '- "chat": the author is asking a question, brainstorming, checking your opinion, or making conversation (do NOT mutate steering notes; just talk naturally like a smart co-showrunner!).\n'
+            '- "update_settings": author asks to change words/ch, tolerance, quality gate, max revisions, target chapter, or pause interval (set apply_to_all_plans=true if they want existing chapter plans updated too).\n'
+            '- "batch_revise": author asks to expand/tighten/revise/redo a range of existing chapters (set chapter_from, chapter_to, optional target_words_per_chapter, and clear instruction).\n'
+            '- "retitle_chapters": author asks to replace generic/untitled chapter titles across chapter_from..chapter_to.\n'
+            '- "update_chapter": author asks to rename a single chapter or change its POV/word target.\n'
+            '- "control": author asks to "pause", "stop", or "resume" auto-run.\n'
+            '- "steer": author gives a creative direction or rule that should guide upcoming Writer/Editor/Reader passes.\n\n'
+            "Write `reply` like a real, warm, sharp human Managing Editor talking directly to the author — natural, candid, conversational (2–4 short sentences max, no robotic status templates). Ask a quick clarifying/next-step question if helpful.\n"
+            "Return ONLY valid JSON matching:\n"
+            '{"intent": "chat|steer|update_settings|batch_revise|retitle_chapters|update_chapter|control", '
+            '"reply": "<warm, natural human response>", '
+            '"target_words_per_chapter": null, "tolerance_percent": null, '
+            '"auto_run_quality_threshold": null, "auto_run_max_revisions": null, '
+            '"auto_run_target_chapter": null, "auto_run_pause_every": null, "apply_to_all_plans": false, '
+            '"chapter_from": null, "chapter_to": null, "instruction": "", '
+            '"chapter_number": null, "new_title": "", "pov_character_name": "", '
+            '"control_action": "", "steering_text": ""}'
+        )
+
+        cmd: Optional[_ManagerCommandSchema] = None
+        try:
+            cmd, _ = _generate_validated_json(
+                adapter=adapter,
+                prompt=prompt,
+                system_prompt=(
+                    "You are the novel studio's Managing Editor — a trusted, perceptive human creative partner. "
+                    "Speak warmly, directly, and concisely (never like a stiff log message). "
+                    "Only trigger actions the author explicitly asked for. Respond with valid JSON only."
+                ),
+                schema_cls=_ManagerCommandSchema,
+                model=model_name,
+                max_tokens=600,
+                temperature=0.55,
+                retries=1,
+                usage_ctx={"project": project, "role": "manager", "chapter_number": project.auto_run_current_chapter or None},
+            )
+        except Exception as exc:
+            logger.warning("Manager command parse failed, falling back to steer: %s", exc)
+            cmd = _ManagerCommandSchema(intent="steer", reply="Added to active steering direction.", steering_text=msg)
+
+        intent = (cmd.intent or "steer").strip().lower()
+        if intent not in ALLOWED_MANAGER_INTENTS:
+            intent = "steer"
+
+        reply = (cmd.reply or "").strip()
+
+        if intent == "control":
+            act = (cmd.control_action or "").strip().lower()
+            if act == "pause":
+                AutonomousNovelRunner.request_pause(project)
+                reply = reply or "Paused Auto-Run cleanly after the current step."
+                action_taken = "paused"
+            elif act == "stop":
+                AutonomousNovelRunner.request_stop(project)
+                reply = reply or "Stopped Auto-Run and returned to manual mode."
+                action_taken = "stopped"
+            elif act == "resume":
+                ok, reason = AutonomousNovelRunner.preflight_check(project, user)
+                if not ok:
+                    reply = f"Cannot resume Auto-Run: {reason}"
+                    action_taken = "resume_blocked"
+                else:
+                    started, mode = AutonomousNovelRunner.dispatch_autorun(project, user)
+                    reply = reply or (f"Resumed Auto-Run ({mode})." if started else "Auto-Run is already running.")
+                    action_taken = "resumed" if started else "already_running"
+            else:
+                intent = "steer"
+                action_taken = "steer"
+
+        if intent == "update_settings":
+            changed = []
+            if cmd.target_words_per_chapter is not None:
+                project.target_words_per_chapter = max(300, min(10000, int(cmd.target_words_per_chapter)))
+                changed.append(f"words/ch={project.target_words_per_chapter}")
+            if cmd.tolerance_percent is not None:
+                project.tolerance_percent = max(5, min(50, int(cmd.tolerance_percent)))
+                changed.append(f"tolerance=±{project.tolerance_percent}%")
+            if cmd.auto_run_quality_threshold is not None:
+                project.auto_run_quality_threshold = max(1, min(10, int(cmd.auto_run_quality_threshold)))
+                changed.append(f"gate={project.auto_run_quality_threshold}/10")
+            if cmd.auto_run_max_revisions is not None:
+                project.auto_run_max_revisions = max(0, min(10, int(cmd.auto_run_max_revisions)))
+                changed.append(f"max_rev={'∞' if project.auto_run_max_revisions == 0 else project.auto_run_max_revisions}")
+            if cmd.auto_run_target_chapter is not None:
+                project.auto_run_target_chapter = max(1, min(4000, int(cmd.auto_run_target_chapter)))
+                changed.append(f"target_ch={project.auto_run_target_chapter}")
+            if cmd.auto_run_pause_every is not None:
+                project.auto_run_pause_every = max(0, min(100, int(cmd.auto_run_pause_every)))
+                changed.append(f"pause_every={project.auto_run_pause_every}")
+
+            if changed:
+                project.save()
+            updated_plans = 0
+            if cmd.apply_to_all_plans and (cmd.target_words_per_chapter is not None or cmd.tolerance_percent is not None):
+                updated_plans = ChapterPlan.objects.filter(chapter__project=project).update(
+                    target_words=project.target_words_per_chapter,
+                    tolerance_percent=project.tolerance_percent,
+                )
+                changed.append(f"updated {updated_plans} chapter plan(s)")
+            action_taken = "settings_updated"
+            reply = reply or (f"Updated: {', '.join(changed)}." if changed else "No settings changed.")
+
+        elif intent == "update_chapter":
+            ch_num = int(cmd.chapter_number or 0)
+            ch = Chapter.objects.filter(project=project, chapter_number=ch_num).first()
+            if not ch:
+                action_taken = "chapter_not_found"
+                reply = f"Chapter {ch_num} does not exist yet."
+            else:
+                updates = []
+                if cmd.new_title.strip():
+                    ch.title = cmd.new_title.strip()[:200]
+                    updates.append("title")
+                if cmd.pov_character_name.strip():
+                    ch.pov_character_name = cmd.pov_character_name.strip()[:100]
+                    updates.append("pov_character_name")
+                if updates:
+                    ch.save(update_fields=[*updates, "updated_at"])
+                if cmd.target_words_per_chapter is not None:
+                    plan, _ = ChapterPlan.objects.get_or_create(chapter=ch, defaults={"target_words": project.target_words_per_chapter})
+                    plan.target_words = max(300, min(10000, int(cmd.target_words_per_chapter)))
+                    plan.save(update_fields=["target_words", "updated_at"])
+                    updates.append(f"target_words={plan.target_words}")
+                action_taken = "chapter_updated"
+                reply = reply or f"Updated Chapter {ch_num}: {', '.join(updates) or 'no changes'}."
+
+        elif intent == "retitle_chapters":
+            ch_from = max(1, int(cmd.chapter_from or 1))
+            ch_to = max(ch_from, min(4000, int(cmd.chapter_to or latest_drafted or ch_from)))
+            if run_async:
+                AutonomousNovelRunner.start_retitle_batch(project, ch_from, ch_to, user)
+                action_taken = "retitle_queued"
+                reply = reply or f"Queued auto-titling for generic titles in Chapters {ch_from}–{ch_to}."
+            else:
+                titled = AutonomousNovelRunner.run_retitle_batch(project, ch_from, ch_to, adapter=adapter)
+                action_taken = "retitle_done"
+                reply = reply or f"Retitled {titled} chapter(s) across Ch {ch_from}–{ch_to}."
+
+        elif intent == "batch_revise":
+            ch_from = max(1, int(cmd.chapter_from or 1))
+            ch_to = max(ch_from, min(4000, int(cmd.chapter_to or latest_drafted or ch_from)))
+            new_tw = (
+                max(300, min(10000, int(cmd.target_words_per_chapter)))
+                if cmd.target_words_per_chapter is not None
+                else None
+            )
+            if new_tw is not None:
+                project.target_words_per_chapter = new_tw
+                project.save(update_fields=["target_words_per_chapter", "updated_at"])
+            instr = (cmd.instruction or msg).strip()
+            if run_async:
+                started = AutonomousNovelRunner.start_batch_revise(
+                    project, ch_from, ch_to, instr, user, target_words=new_tw
+                )
+                action_taken = "batch_revise_queued" if started else "already_running"
+                reply = (
+                    reply or f"Started revising Chapters {ch_from}–{ch_to} in the background"
+                    + (f" (target ~{new_tw} words)." if new_tw else ".")
+                ) if started else "A runner is already active for this novel. Pause it first, then retry."
+            else:
+                done = AutonomousNovelRunner.run_batch_revise(
+                    project, ch_from, ch_to, instr, user, target_words=new_tw, adapter=adapter
+                )
+                action_taken = "batch_revise_done"
+                reply = reply or f"Revised {done} chapter(s) across Ch {ch_from}–{ch_to}."
+
+        elif intent == "chat":
+            action_taken = "chat"
+            reply = reply or "Good point — tell me the direction you're leaning and I'll line up the team."
+
+        elif intent == "steer":
+            steer_msg = (cmd.steering_text or msg).strip()
+            current = (project.auto_run_steering_note or "").strip()
+            updated = f"{current}\n- [Author btw]: {steer_msg}" if current else steer_msg
+            if len(updated) > 2500:
+                updated = updated[-2500:]
+            project.auto_run_steering_note = updated
+            project.save(update_fields=["auto_run_steering_note", "updated_at"])
+            action_taken = "steer"
+            reply = reply or "Got it — I've folded that into our direction for the next pass."
+
+        log_detail = "" if action_taken in ("chat", "steer") else f"Executed: {action_taken.replace('_', ' ')}"
+        AutonomousNovelRunner.log_event(
+            project,
+            "manager",
+            reply,
+            chapter_number=project.auto_run_current_chapter or None,
+            detail=log_detail,
+        )
+        return {"intent": intent, "action_taken": action_taken, "reply": reply}
 
 
 class ResearcherAgent:
@@ -2338,6 +2595,154 @@ class AutonomousNovelRunner:
             "ripple": ripple,
             "changed": True,
         }
+
+    @classmethod
+    def run_retitle_batch(
+        cls,
+        project: Project,
+        ch_from: int,
+        ch_to: int,
+        adapter: Optional[BaseProviderAdapter] = None,
+    ) -> int:
+        if adapter is None:
+            adapter = ProviderGateway.get_adapter_with_fallback(user=project.owner, project=project, task="extraction")
+        chs = list(
+            Chapter.objects.filter(
+                project=project,
+                chapter_number__gte=ch_from,
+                chapter_number__lte=ch_to,
+                active_draft_id__isnull=False,
+            ).order_by("chapter_number")
+        )
+        titled = 0
+        for ch in chs:
+            if not is_generic_chapter_title(ch.title):
+                continue
+            d = DraftArtifact.objects.filter(id=ch.active_draft_id, chapter=ch).first()
+            if not d or not d.prose_content.strip():
+                continue
+            try:
+                new_t = cls.ensure_chapter_title(ch, d.prose_content, adapter=adapter)
+                if not is_generic_chapter_title(new_t):
+                    titled += 1
+                    cls.log_event(project, "architect", f"Titled Chapter {ch.chapter_number}: “{new_t}”.", chapter_number=ch.chapter_number)
+            except Exception as exc:
+                logger.warning("Batch retitle failed on ch %s: %s", ch.chapter_number, exc)
+        cls.log_event(project, "manager", f"Finished auto-titling: {titled} chapter(s) updated in Ch {ch_from}–{ch_to}.")
+        return titled
+
+    @classmethod
+    def start_retitle_batch(cls, project: Project, ch_from: int, ch_to: int, user) -> None:
+        def _worker():
+            close_old_connections()
+            try:
+                proj = Project.objects.get(id=project.id)
+                cls.run_retitle_batch(proj, ch_from, ch_to)
+            finally:
+                close_old_connections()
+
+        threading.Thread(target=_worker, name=f"taletomo-retitle-{str(project.id)[:8]}", daemon=True).start()
+
+    @classmethod
+    def run_batch_revise(
+        cls,
+        project: Project,
+        ch_from: int,
+        ch_to: int,
+        instruction: str,
+        user,
+        target_words: Optional[int] = None,
+        adapter: Optional[BaseProviderAdapter] = None,
+    ) -> int:
+        chs = list(
+            Chapter.objects.filter(
+                project=project,
+                chapter_number__gte=ch_from,
+                chapter_number__lte=ch_to,
+                active_draft_id__isnull=False,
+            ).order_by("chapter_number")
+        )
+        if not chs:
+            cls.log_event(project, "manager", f"No drafted chapters found in Ch {ch_from}–{ch_to}.")
+            return 0
+
+        if target_words is not None:
+            for ch in chs:
+                plan, _ = ChapterPlan.objects.get_or_create(chapter=ch, defaults={"target_words": target_words})
+                plan.target_words = target_words
+                plan.tolerance_percent = project.tolerance_percent
+                plan.save(update_fields=["target_words", "tolerance_percent", "updated_at"])
+
+        revised_count = 0
+        for ch in chs:
+            project.refresh_from_db()
+            if project.auto_run_stop_requested:
+                cls.log_event(project, "manager", f"Batch revision paused at Chapter {ch.chapter_number} ({revised_count} completed).")
+                break
+            try:
+                res = cls.revise_existing_chapter(
+                    project=project,
+                    chapter_number=ch.chapter_number,
+                    instruction=instruction,
+                    user=user,
+                    adapter=adapter,
+                )
+                if res.get("changed"):
+                    revised_count += 1
+            except Exception as exc:
+                logger.warning("Batch revise failed on ch %s: %s", ch.chapter_number, exc)
+                cls.log_event(project, "system", f"Skipped Ch {ch.chapter_number} during batch revise: {exc}", chapter_number=ch.chapter_number)
+        project.auto_run_status = Project.AutoRunStatus.PAUSED
+        project.auto_run_stop_requested = False
+        project.save(update_fields=["auto_run_status", "auto_run_stop_requested", "updated_at"])
+        cls.log_event(project, "manager", f"Batch revision finished: {revised_count}/{len(chs)} chapter(s) updated in Ch {ch_from}–{ch_to}. Previous versions preserved.")
+        return revised_count
+
+    @classmethod
+    def start_batch_revise(
+        cls,
+        project: Project,
+        ch_from: int,
+        ch_to: int,
+        instruction: str,
+        user,
+        target_words: Optional[int] = None,
+    ) -> bool:
+        key = str(project.id)
+        with _RUNNER_LOCK:
+            existing = _ACTIVE_RUNNERS.get(key)
+            if existing and existing.is_alive():
+                return False
+            project.auto_run_status = Project.AutoRunStatus.RUNNING
+            project.auto_run_stop_requested = False
+            project.auto_run_error = ""
+            project.auto_run_heartbeat = timezone.now()
+            project.save(update_fields=["auto_run_status", "auto_run_stop_requested", "auto_run_error", "auto_run_heartbeat", "updated_at"])
+
+            def _worker():
+                close_old_connections()
+                try:
+                    proj = Project.objects.get(id=project.id)
+                    u = User.objects.get(pk=user.pk)
+                    cls.run_batch_revise(proj, ch_from, ch_to, instruction, u, target_words=target_words)
+                except Exception as exc:
+                    logger.exception("Batch revise thread crashed for %s", key)
+                    try:
+                        proj = Project.objects.get(id=project.id)
+                        proj.auto_run_status = Project.AutoRunStatus.ERROR
+                        proj.auto_run_error = str(exc)
+                        proj.save(update_fields=["auto_run_status", "auto_run_error", "updated_at"])
+                    except Exception:
+                        pass
+                finally:
+                    with _RUNNER_LOCK:
+                        _ACTIVE_RUNNERS.pop(key, None)
+                    close_old_connections()
+
+            t = threading.Thread(target=_worker, name=f"taletomo-batchrev-{key[:8]}", daemon=True)
+            _ACTIVE_RUNNERS[key] = t
+            t.start()
+            return True
 
     @classmethod
     def run_batch(cls, project_id: str, user_id: int):

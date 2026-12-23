@@ -120,7 +120,7 @@
 
         <form id="autorun-steer-form" class="autorun-steer-bar" method="post" action="{% url 'taletomo:project_autorun_steer' project.id %}">
           {% csrf_token %}
-          <input id="autorun-steer-input" type="text" name="message" class="form-control" placeholder="Steer agents mid-run… (e.g. “Raise tension and sharpen dialogue”)" autocomplete="off">
+          <input id="autorun-steer-input" type="text" name="message" class="form-control" placeholder="Ask Manager anything… (e.g. “Expand ch 1–14 to 1500 words”, “Set gate 9”, or steer)" autocomplete="off">
           <button type="submit" class="btn btn-primary btn-sm">Send</button>
         </form>
       </div>
@@ -745,6 +745,10 @@
           if (!res.ok) return;
           const data = await res.json();
           if (data.log) renderLog(data.log);
+          if (data.status && typeof syncActionButtons === 'function') {
+            syncActionButtons(data.status, false);
+            if (data.status === 'running') startLiveUpdates();
+          }
           if (steeringTextarea && data.steering_note !== undefined) {
             steeringTextarea.value = data.steering_note;
           }

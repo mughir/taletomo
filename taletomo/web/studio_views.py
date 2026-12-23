@@ -753,29 +753,35 @@ def project_autorun_settings(request, project_id):
 @login_required
 @require_POST
 def project_autorun_steer(request, project_id):
-    """Quick 'btw / steer' chat endpoint injected live into the running Writer/Editor/Reader loop."""
+    """Natural-language Manager command & live steering chat endpoint."""
+    from taletomo.generation.studio_agents import ManagerAgent
+
     project = get_object_or_404(Project, id=project_id, owner=request.user)
     msg = (request.POST.get("message") or "").strip()
     if not msg:
         return JsonResponse({"ok": False, "error": "Empty message"}, status=400)
-
-    current = (project.auto_run_steering_note or "").strip()
-    updated = f"{current}\n- [Author btw]: {msg}" if current else msg
-    if len(updated) > 2500:
-        updated = updated[-2500:]
-    project.auto_run_steering_note = updated
-    project.save(update_fields=["auto_run_steering_note", "updated_at"])
 
     AutonomousNovelRunner.log_event(
         project,
         "author",
         msg,
         chapter_number=project.auto_run_current_chapter or None,
-        detail="Added to active steering direction for next Writer / Editor / Reader pass.",
     )
-    recent = [e.to_dict() for e in AgentLog.objects.filter(project=project).order_by("-created_at")[:100]]
+    outcome = ManagerAgent.handle_author_command(project, msg, request.user)
+    project.refresh_from_db()
+    recent = [e.to_dict() for e in AgentLog.objects.filter(project=project).order_by("-created_at", "-id")[:100]]
     recent.reverse()
-    return JsonResponse({"ok": True, "steering_note": project.auto_run_steering_note, "log": recent})
+    return JsonResponse(
+        {
+            "ok": True,
+            "intent": outcome.get("intent"),
+            "action_taken": outcome.get("action_taken"),
+            "reply": outcome.get("reply"),
+            "steering_note": project.auto_run_steering_note,
+            "status": project.auto_run_status,
+            "log": recent,
+        }
+    )
 
 
 @login_required

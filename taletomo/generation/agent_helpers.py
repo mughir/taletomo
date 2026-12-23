@@ -229,6 +229,42 @@ class _ManagerQASchema(BaseModel):
     upgrade_directive: str = ""
 
 
+ALLOWED_MANAGER_INTENTS = (
+    "chat",
+    "steer",
+    "update_settings",
+    "batch_revise",
+    "retitle_chapters",
+    "update_chapter",
+    "control",
+)
+
+
+class _ManagerCommandSchema(BaseModel):
+    intent: str = "steer"
+    reply: str = ""
+    # update_settings fields (None = leave unchanged)
+    target_words_per_chapter: Optional[int] = None
+    tolerance_percent: Optional[int] = None
+    auto_run_quality_threshold: Optional[int] = None
+    auto_run_max_revisions: Optional[int] = None
+    auto_run_target_chapter: Optional[int] = None
+    auto_run_pause_every: Optional[int] = None
+    apply_to_all_plans: bool = False
+    # batch_revise / retitle_chapters fields
+    chapter_from: Optional[int] = None
+    chapter_to: Optional[int] = None
+    instruction: str = ""
+    # update_chapter fields
+    chapter_number: Optional[int] = None
+    new_title: str = ""
+    pov_character_name: str = ""
+    # control field: "pause" | "stop" | "resume"
+    control_action: str = ""
+    # steer text override
+    steering_text: str = ""
+
+
 def compute_readability_metrics(prose: str) -> Dict[str, Any]:
     """Deterministic readability & pacing metrics (zero LLM cost) for Reader Critic scoring."""
     text = (prose or "").strip()

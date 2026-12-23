@@ -1443,3 +1443,115 @@ def test_readability_metrics_and_multi_persona_reader_panel():
     assert result["readability"] == 8  # mean(9, 8, 7)
     assert len(result["persona_reviews"]) == 3
     assert result["weaknesses"] == ["Trim middle"]  # deduplicated
+
+
+@pytest.mark.django_db
+def test_manager_handle_author_command_routes_actions():
+    from taletomo.generation.models import DraftArtifact, DraftStatus
+    from taletomo.generation.studio_agents import ManagerAgent
+    from taletomo.planning.models import AgentLog, Chapter, ChapterPlan, Project
+    from taletomo.providers.adapters import ProviderResponse
+
+    user = get_user_model().objects.create_user(username="mgr_cmd_u", password="pw")
+    project = PlanningService.create_project_with_scaffold(
+        owner=user, title="Cmd Test", premise="Test", target_chapters=4
+    )
+    ch1 = Chapter.objects.get(project=project, chapter_number=1)
+    d1 = DraftArtifact.objects.create(
+        chapter=ch1, version_number=1, prose_content="Opening scene text here." * 10, word_count=40, status=DraftStatus.ACCEPTED
+    )
+    ch1.active_draft_id = d1.id
+    ch1.save(update_fields=["active_draft_id"])
+    p1, _ = ChapterPlan.objects.get_or_create(chapter=ch1, defaults={"target_words": 800})
+    p1.target_words = 800
+    p1.save()
+
+    class _CmdAdapter:
+        def __init__(self, payload):
+            self.payload = payload
+            self.config = type("Cfg", (), {"name": "C", "get_model_for_task": lambda *a: "m"})()
+
+        def generate_text(self, **kwargs):
+            return ProviderResponse(content=self.payload, model="m")
+
+    # 1. update_settings with apply_to_all_plans=True
+    r1 = ManagerAgent.handle_author_command(
+        project,
+        "Change words per chapter to 1500 and update all chapter plans",
+        user,
+        adapter=_CmdAdapter('{"intent": "update_settings", "reply": "Set 1500 words/ch and updated plans.", "target_words_per_chapter": 1500, "apply_to_all_plans": true}'),
+        run_async=False,
+    )
+    assert r1["action_taken"] == "settings_updated"
+    project.refresh_from_db()
+    p1.refresh_from_db()
+    assert project.target_words_per_chapter == 1500
+    assert p1.target_words == 1500
+
+    # 2. update_chapter
+    r2 = ManagerAgent.handle_author_command(
+        project,
+        "Rename chapter 1 to Red Ledger",
+        user,
+        adapter=_CmdAdapter('{"intent": "update_chapter", "reply": "Renamed Ch 1.", "chapter_number": 1, "new_title": "Red Ledger"}'),
+        run_async=False,
+    )
+    assert r2["action_taken"] == "chapter_updated"
+    ch1.refresh_from_db()
+    assert ch1.title == "Red Ledger"
+
+    # 3. control pause
+    project.auto_run_status = Project.AutoRunStatus.RUNNING
+    project.save(update_fields=["auto_run_status"])
+    r3 = ManagerAgent.handle_author_command(
+        project,
+        "Pause auto-run",
+        user,
+        adapter=_CmdAdapter('{"intent": "control", "reply": "Pausing.", "control_action": "pause"}'),
+        run_async=False,
+    )
+    assert r3["action_taken"] == "paused"
+    project.refresh_from_db()
+    assert project.auto_run_stop_requested is True
+
+    # 4. steer fallback
+    r4 = ManagerAgent.handle_author_command(
+        project,
+        "Raise tension in boardroom scenes",
+        user,
+        adapter=_CmdAdapter('{"intent": "steer", "reply": "Added steering note.", "steering_text": "Raise tension in boardroom scenes"}'),
+        run_async=False,
+    )
+    assert r4["action_taken"] == "steer"
+    project.refresh_from_db()
+    assert "Raise tension in boardroom scenes" in project.auto_run_steering_note
+
+    # 5. conversational chat intent remembers history and does NOT mutate steering_note
+    prev_steering = project.auto_run_steering_note
+    seen_prompts = []
+
+    class _ChatAdapter:
+        def __init__(self):
+            self.config = type("Cfg", (), {"name": "C", "get_model_for_task": lambda *a: "m"})()
+
+        def generate_text(self, prompt="", **kwargs):
+            seen_prompts.append(prompt)
+            return ProviderResponse(
+                content='{"intent": "chat", "reply": "The pacing feels brisk so far — want me to slow down the next scene?"}',
+                model="m",
+            )
+
+    r5 = ManagerAgent.handle_author_command(
+        project,
+        "Hey, how is the pacing feeling right now?",
+        user,
+        adapter=_ChatAdapter(),
+        run_async=False,
+    )
+    assert r5["action_taken"] == "chat"
+    assert "Recent conversation:" in seen_prompts[0]
+    project.refresh_from_db()
+    assert project.auto_run_steering_note == prev_steering
+    latest_mgr = AgentLog.objects.filter(project=project, role="manager").order_by("-created_at", "-id").first()
+    assert latest_mgr.detail == ""
+    assert AgentLog.objects.filter(project=project, role="manager").count() >= 5
