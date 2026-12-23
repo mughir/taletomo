@@ -2200,6 +2200,8 @@ class AutonomousNovelRunner:
         stalled_passes = 0
         escalations = 0
         max_escalations = 3
+        clean_redrafts = 0
+        max_clean_redrafts = 1
 
         attempt = 0
         prev_fb = project.auto_run_last_feedback or {}
@@ -2298,10 +2300,53 @@ class AutonomousNovelRunner:
 
             if stalled_passes >= 2 and not limit_reached and not cls._should_stop(project.id):
                 if escalations >= max_escalations:
+                    if clean_redrafts < max_clean_redrafts:
+                        clean_redrafts += 1
+                        escalations = 0
+                        stalled_passes = 0
+                        prev_blockers = None
+                        prev_score = None
+                        cls.log_event(
+                            project,
+                            "manager",
+                            f"Line-editing stalled on Ch {chapter.chapter_number} — ordering a fresh clean redraft (attempt {clean_redrafts}/{max_clean_redrafts}) instead of pushing it back to you.",
+                            chapter_number=chapter.chapter_number,
+                            detail="Previous drafts stay preserved in Versions.",
+                        )
+                        try:
+                            redraft_job = GenerationJob.objects.create(
+                                project=project,
+                                user=user,
+                                job_type="chapter_draft",
+                                idempotency_key=f"mgr-redraft-{chapter.id}-{uuid.uuid4().hex[:8]}",
+                                target_chapter_id=chapter.id,
+                                stage=f"Manager clean redraft of Chapter {chapter.chapter_number}",
+                            )
+                            new_d = GenerationPipeline.execute_chapter_generation(
+                                job=redraft_job,
+                                worker_id=f"mgr-redraft-{str(project.id)[:8]}",
+                                custom_adapter=drafting_adapter,
+                            )
+                            if new_d and new_d.prose_content.strip():
+                                draft = new_d
+                                chapter.active_draft_id = draft.id
+                                chapter.current_word_count = draft.word_count
+                                chapter.save(update_fields=["active_draft_id", "current_word_count", "updated_at"])
+                                cls.cleanup_superseded_findings(chapter, draft.id)
+                                cls.log_event(
+                                    project,
+                                    "writer",
+                                    f"Delivered fresh clean redraft v{draft.version_number} ({draft.word_count} words) on Manager's order.",
+                                    chapter_number=chapter.chapter_number,
+                                )
+                                attempt += 1
+                                continue
+                        except Exception as exc:
+                            logger.warning("Manager clean redraft failed for ch %s: %s", chapter.chapter_number, exc)
                     cls.log_event(
                         project,
                         "manager",
-                        f"Ch {chapter.chapter_number} remained stuck after {escalations} Manager escalations — holding in REVIEW for author input.",
+                        f"Ch {chapter.chapter_number} remained stuck even after Manager escalations & clean redraft — holding in REVIEW to protect token budget.",
                         chapter_number=chapter.chapter_number,
                     )
                     break
