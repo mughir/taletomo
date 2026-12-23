@@ -32,18 +32,18 @@
         </span>
       </div>
 
-      <div class="autorun-actions" style="margin:0;">
-        <form method="post" action="{% url 'taletomo:project_autorun_start' project.id %}" style="margin:0;">
+      <div class="autorun-actions" id="autorun-actions" style="margin:0;">
+        <form id="autorun-start-form" method="post" action="{% url 'taletomo:project_autorun_start' project.id %}" style="margin:0;{% if project.auto_run_status == 'running' %}display:none;{% endif %}">
           {% csrf_token %}
-          <button type="submit" class="btn btn-primary btn-sm">{% if project.auto_run_status == 'paused' %}Resume Auto-Run{% else %}Start Auto-Run{% endif %}</button>
+          <button type="submit" id="autorun-start-btn" class="btn btn-primary btn-sm">{% if project.auto_run_status == 'paused' %}Resume Auto-Run{% else %}Start Auto-Run{% endif %}</button>
         </form>
-        <form method="post" action="{% url 'taletomo:project_autorun_pause' project.id %}" style="margin:0;">
+        <form id="autorun-pause-form" method="post" action="{% url 'taletomo:project_autorun_pause' project.id %}" style="margin:0;{% if project.auto_run_status != 'running' %}display:none;{% endif %}">
           {% csrf_token %}
-          <button type="submit" class="btn btn-secondary btn-sm">Pause</button>
+          <button type="submit" id="autorun-pause-btn" class="btn btn-secondary btn-sm"{% if project.auto_run_stop_requested %} disabled{% endif %}>{% if project.auto_run_stop_requested %}Pausing…{% else %}Pause{% endif %}</button>
         </form>
-        <form method="post" action="{% url 'taletomo:project_autorun_stop' project.id %}" style="margin:0;">
+        <form id="autorun-stop-form" method="post" action="{% url 'taletomo:project_autorun_stop' project.id %}" style="margin:0;{% if project.auto_run_status != 'running' and project.auto_run_status != 'paused' %}display:none;{% endif %}">
           {% csrf_token %}
-          <button type="submit" class="btn btn-secondary btn-sm btn-stop-outline">Stop</button>
+          <button type="submit" id="autorun-stop-btn" class="btn btn-secondary btn-sm btn-stop-outline">Stop</button>
         </form>
       </div>
     </div>
@@ -526,11 +526,67 @@
       return q ? (statusUrl + '?' + q) : statusUrl;
     }
 
+    function syncActionButtons(status, stopRequested) {
+      const startForm = document.getElementById('autorun-start-form');
+      const startBtn = document.getElementById('autorun-start-btn');
+      const pauseForm = document.getElementById('autorun-pause-form');
+      const pauseBtn = document.getElementById('autorun-pause-btn');
+      const stopForm = document.getElementById('autorun-stop-form');
+      const stopBtn = document.getElementById('autorun-stop-btn');
+
+      if (startForm && startBtn) {
+        const showStart = status !== 'running';
+        startForm.style.display = showStart ? '' : 'none';
+        if (showStart) {
+          startBtn.disabled = false;
+          startBtn.textContent = status === 'paused' ? 'Resume Auto-Run' : 'Start Auto-Run';
+        }
+      }
+      if (pauseForm && pauseBtn) {
+        const showPause = status === 'running';
+        pauseForm.style.display = showPause ? '' : 'none';
+        if (showPause) {
+          pauseBtn.disabled = Boolean(stopRequested);
+          pauseBtn.textContent = stopRequested ? 'Pausing…' : 'Pause';
+        }
+      }
+      if (stopForm && stopBtn) {
+        const showStop = status === 'running' || status === 'paused';
+        stopForm.style.display = showStop ? '' : 'none';
+        if (showStop) {
+          stopBtn.disabled = Boolean(status === 'running' && stopRequested);
+          stopBtn.textContent = 'Stop';
+        }
+      }
+    }
+
+    // Immediate single-click feedback so users never have to click twice
+    [
+      ['autorun-start-form', 'autorun-start-btn', 'Starting…'],
+      ['autorun-pause-form', 'autorun-pause-btn', 'Pausing…'],
+      ['autorun-stop-form', 'autorun-stop-btn', 'Stopping…'],
+    ].forEach(function(pair) {
+      const f = document.getElementById(pair[0]);
+      const b = document.getElementById(pair[1]);
+      if (!f || !b) return;
+      f.addEventListener('submit', function() {
+        b.disabled = true;
+        b.textContent = pair[2];
+        if (pair[0] === 'autorun-pause-form' && liveLine) {
+          liveLine.innerHTML = '<div><strong>Pause requested</strong> — finishing the current step safely before pausing.</div>';
+        } else if (pair[0] === 'autorun-stop-form' && liveLine) {
+          liveLine.innerHTML = '<div><strong>Stop requested</strong> — switching back to manual mode after the current step.</div>';
+        }
+      });
+    });
+
     function applyStatusPayload(data, prependOlder) {
       if (!data) return;
       const status = data.status || 'idle';
+      const stopReq = Boolean(data.stop_requested);
       if (badge) badge.className = 'autorun-pill is-' + status;
-      if (badgeText) badgeText.textContent = status.toUpperCase();
+      if (badgeText) badgeText.textContent = (status === 'running' && stopReq) ? 'PAUSING…' : status.toUpperCase();
+      syncActionButtons(status, stopReq);
       if (progressText && data.approved_count !== undefined) progressText.textContent = data.approved_count + ' / ' + data.target_chapter;
       if (strip) strip.className = 'autorun-strip is-' + status;
       if (data.story_ledger) updateLedger(data.story_ledger, data.open_findings);
