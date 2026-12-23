@@ -12,6 +12,7 @@ urlpatterns = [
     path("projects/wizard/api/", views.project_wizard_api, name="project_wizard_api"),
     path("projects/<uuid:project_id>/", views.project_overview, name="project_overview"),
     path("projects/<uuid:project_id>/studio/", views.project_studio, name="project_studio"),
+    path("projects/<uuid:project_id>/settings/", views.project_settings, name="project_settings"),
     path("projects/<uuid:project_id>/health/", views.project_health, name="project_health"),
     path("projects/<uuid:project_id>/memory/", views.project_memory, name="project_memory"),
     path("projects/<uuid:project_id>/bible/", views.project_bible, name="project_bible"),

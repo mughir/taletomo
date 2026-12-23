@@ -24,12 +24,38 @@
             <div class="item-card">
               <div class="item-card-head">
                 <span class="item-title">{{ r.title }}</span>
-                <span class="badge badge-subtle">{{ r.get_category_display }}</span>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <span class="badge badge-subtle">{{ r.get_category_display }}</span>
+                  <form method="post" style="margin:0;" onsubmit="return confirm('Delete world rule \'{{ r.title|escapejs }}\'?');">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="delete">
+                    <input type="hidden" name="item_id" value="{{ r.id }}">
+                    <button type="submit" class="btn btn-quiet btn-sm" style="color:var(--danger);padding:2px 6px;">Delete</button>
+                  </form>
+                </div>
               </div>
               <p class="item-meta">{{ r.rule_statement }}</p>
               {% if r.forbidden_violations %}
                 <p class="item-danger-text"><strong>Forbidden outcomes:</strong> {{ r.forbidden_violations }}</p>
               {% endif %}
+              <details style="margin-top:8px;">
+                <summary style="cursor:pointer;font-size:0.78rem;color:var(--primary);font-weight:600;">Edit rule</summary>
+                <form method="post" style="margin-top:8px;display:flex;flex-direction:column;gap:8px;">
+                  {% csrf_token %}
+                  <input type="hidden" name="action" value="edit">
+                  <input type="hidden" name="item_id" value="{{ r.id }}">
+                  <input type="text" name="title" value="{{ r.title }}" class="form-control" required>
+                  <select name="category" class="form-control">
+                    <option value="magic" {% if r.category == 'magic' %}selected{% endif %}>Magic System</option>
+                    <option value="tech" {% if r.category == 'tech' %}selected{% endif %}>Technology / Science</option>
+                    <option value="social" {% if r.category == 'social' %}selected{% endif %}>Social / Cultural</option>
+                    <option value="physical" {% if r.category == 'physical' %}selected{% endif %}>Physical / Environmental</option>
+                  </select>
+                  <textarea name="rule_statement" rows="2" class="form-control" required>{{ r.rule_statement }}</textarea>
+                  <input type="text" name="forbidden_violations" value="{{ r.forbidden_violations }}" placeholder="Forbidden violations" class="form-control">
+                  <button type="submit" class="btn btn-secondary btn-sm">Save changes</button>
+                </form>
+              </details>
             </div>
           {% endfor %}
         </div>

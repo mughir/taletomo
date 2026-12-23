@@ -61,12 +61,13 @@
 
   <div>
     <div class="card">
-      <div class="card-header">
-        <h2>Novel settings</h2>
+      <div class="card-header" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <h2 style="margin:0;">Novel settings</h2>
+        <a href="{% url 'taletomo:project_settings' project.id %}" class="btn btn-secondary btn-sm">Edit settings</a>
       </div>
       <dl class="settings-list">
         <div><dt>Target chapters</dt><dd>{{ project.target_chapters }}</dd></div>
-        <div><dt>Target words / chapter</dt><dd>{{ project.target_words_per_chapter }}</dd></div>
+        <div><dt>Target words / chapter</dt><dd>{{ project.target_words_per_chapter }} (±{{ project.tolerance_percent }}%)</dd></div>
         <div><dt>Genre</dt><dd>{{ project.genre }}</dd></div>
         <div><dt>Tone</dt><dd>{{ project.tone }}</dd></div>
         <div><dt>POV</dt><dd>{{ project.pov }}</dd></div>

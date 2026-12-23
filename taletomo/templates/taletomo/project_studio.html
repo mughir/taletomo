@@ -183,6 +183,16 @@
               <label class="autorun-field">Token cap (0 = ∞)
                 <input type="number" name="token_limit" min="0" step="10000" value="{{ project.auto_run_token_limit }}" class="form-control" title="Auto-pause when confirmed tokens reach this limit">
               </label>
+              <label class="autorun-field">Words / ch
+                <input type="number" name="target_words_per_chapter" min="300" max="10000" step="50" value="{{ project.target_words_per_chapter }}" class="form-control">
+              </label>
+              <label class="autorun-field">Tolerance %
+                <input type="number" name="tolerance_percent" min="5" max="50" value="{{ project.tolerance_percent }}" class="form-control">
+              </label>
+              <label class="autorun-field" style="grid-column:1 / -1;display:flex;flex-direction:row;align-items:center;gap:6px;cursor:pointer;">
+                <input type="checkbox" name="apply_words_to_uncommitted" value="1">
+                <span>Apply new words/ch &amp; tolerance to existing uncommitted chapters</span>
+              </label>
               <label class="autorun-field">Cost cap $ (0 = ∞)
                 <input type="number" name="cost_limit_usd" min="0" step="0.50" value="{{ project.auto_run_cost_limit_usd|floatformat:2 }}" class="form-control" title="Auto-pause when confirmed cost reaches this USD cap">
               </label>
@@ -204,6 +214,27 @@
               <label class="autorun-field" style="margin-top:8px;">Penalty Focus
                 <input type="text" name="rubric_avoid_note" value="{{ rubric.avoid_note }}" placeholder="e.g. Penalize info-dumps and flat endings" class="form-control">
               </label>
+            </details>
+            <details style="margin-bottom:10px;border:1px solid var(--hairline-soft);border-radius:10px;padding:8px 10px;background:var(--paper-deep);">
+              <summary style="cursor:pointer;font-size:0.78rem;font-weight:650;color:var(--ink);">Reader Panel (up to 3 personas + Readability)</summary>
+              <p style="font-size:0.72rem;color:var(--ink-soft);margin:6px 0 8px;">Enable 1–3 personas (e.g. Male, 17, high school student) for averaged multi-perspective scoring with readability metrics.</p>
+              <div style="display:flex;flex-direction:column;gap:10px;">
+                {% for ps in persona_slots %}
+                  <div style="padding:8px;border-radius:8px;background:var(--paper-raised);border:1px solid var(--hairline-soft);">
+                    <label style="display:flex;align-items:center;gap:6px;font-size:0.76rem;font-weight:650;margin-bottom:6px;cursor:pointer;">
+                      <input type="checkbox" name="persona_{{ ps.idx }}_enabled" value="1" {% if ps.enabled %}checked{% endif %}>
+                      Reader {{ ps.idx }}
+                    </label>
+                    <div style="display:grid;grid-template-columns:1.4fr 0.6fr 0.8fr;gap:6px;margin-bottom:6px;">
+                      <input type="text" name="persona_{{ ps.idx }}_name" value="{{ ps.name }}" placeholder="Name (e.g. Leo)" class="form-control" style="font-size:0.74rem;padding:4px 7px;">
+                      <input type="number" name="persona_{{ ps.idx }}_age" value="{{ ps.age }}" min="8" max="110" placeholder="Age" class="form-control" style="font-size:0.74rem;padding:4px 7px;">
+                      <input type="text" name="persona_{{ ps.idx }}_gender" value="{{ ps.gender }}" placeholder="Gender" class="form-control" style="font-size:0.74rem;padding:4px 7px;">
+                    </div>
+                    <input type="text" name="persona_{{ ps.idx }}_background" value="{{ ps.background }}" placeholder="Background (e.g. High school student, commuter)" class="form-control" style="font-size:0.74rem;padding:4px 7px;margin-bottom:6px;">
+                    <textarea name="persona_{{ ps.idx }}_personality" rows="2" placeholder="Personality & tastes (e.g. Loves fast hooks, hates walls of text)" class="form-control" style="font-size:0.74rem;padding:4px 7px;">{{ ps.personality }}</textarea>
+                  </div>
+                {% endfor %}
+              </div>
             </details>
             {% if providers|length > 1 %}
               <details style="margin-bottom:10px;border:1px solid var(--hairline-soft);border-radius:10px;padding:8px 10px;background:var(--paper-deep);">

@@ -16,6 +16,18 @@
 
 <form method="post" class="card">
   {% csrf_token %}
+  <input type="hidden" name="action" value="save_contract">
+
+  <div style="display:grid;grid-template-columns:1fr 220px;gap:12px;" class="form-group">
+    <div>
+      <label for="id_chapter_title" class="form-label">Chapter title</label>
+      <input type="text" id="id_chapter_title" name="chapter_title" class="form-control" value="{{ chapter.title }}" maxlength="200" placeholder="Evocative chapter title">
+    </div>
+    <div>
+      <label for="id_pov_char" class="form-label">POV character</label>
+      <input type="text" id="id_pov_char" name="pov_character_name" class="form-control" value="{{ chapter.pov_character_name }}" maxlength="100" placeholder="e.g. Protagonist">
+    </div>
+  </div>
 
   <div class="form-group">
     <label for="id_objectives" class="form-label">Narrative objectives (one per line)</label>
@@ -38,9 +50,15 @@
     <textarea id="id_continuity_requirements" name="continuity_requirements" class="form-control" rows="2" placeholder="e.g. Alaric's left hand remains injured">{{ continuity_text }}</textarea>
   </div>
 
-  <div class="form-group">
-    <label for="id_target_words" class="form-label">Target words</label>
-    <input type="number" id="id_target_words" name="target_words" class="form-control target-words-input" value="{{ plan.target_words }}">
+  <div style="display:grid;grid-template-columns:200px 160px;gap:12px;" class="form-group">
+    <div>
+      <label for="id_target_words" class="form-label">Target words</label>
+      <input type="number" id="id_target_words" name="target_words" class="form-control" min="300" max="10000" value="{{ plan.target_words }}">
+    </div>
+    <div>
+      <label for="id_tolerance_pct" class="form-label">Tolerance (± %)</label>
+      <input type="number" id="id_tolerance_pct" name="tolerance_percent" class="form-control" min="5" max="50" value="{{ plan.tolerance_percent }}">
+    </div>
   </div>
 
   <div class="form-actions">
@@ -49,24 +67,55 @@
   </div>
 </form>
 
-{% if scenes %}
-  <div class="card">
-    <div class="card-header">
-      <h2>Scene breakdown ({{ scenes.count }} scenes)</h2>
-    </div>
-    <div class="stack">
+<div class="card">
+  <div class="card-header">
+    <h2>Scene breakdown ({{ scenes.count }} scene{{ scenes.count|pluralize }})</h2>
+  </div>
+  {% if scenes %}
+    <div class="stack" style="margin-bottom:14px;">
       {% for s in scenes %}
         <div class="item-card">
           <div class="item-card-head">
             <span class="item-title">Scene {{ s.scene_order }}: {{ s.objective }}</span>
-            <span class="badge badge-subtle">~{{ s.estimated_words }} words</span>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <span class="badge badge-subtle">~{{ s.estimated_words }} words</span>
+              <form method="post" style="margin:0;" onsubmit="return confirm('Delete Scene {{ s.scene_order }}?');">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="delete_scene">
+                <input type="hidden" name="scene_id" value="{{ s.id }}">
+                <button type="submit" class="btn btn-quiet btn-sm" style="color:var(--danger);padding:2px 6px;">Delete</button>
+              </form>
+            </div>
           </div>
           {% if s.conflict %}
             <p class="item-meta"><strong>Conflict:</strong> {{ s.conflict }}</p>
           {% endif %}
+          <details style="margin-top:6px;">
+            <summary style="cursor:pointer;font-size:0.78rem;color:var(--primary);font-weight:600;">Edit scene</summary>
+            <form method="post" style="margin-top:8px;display:flex;flex-direction:column;gap:8px;">
+              {% csrf_token %}
+              <input type="hidden" name="action" value="edit_scene">
+              <input type="hidden" name="scene_id" value="{{ s.id }}">
+              <input type="text" name="objective" value="{{ s.objective }}" class="form-control" required>
+              <input type="text" name="conflict" value="{{ s.conflict }}" placeholder="Conflict / tension" class="form-control">
+              <input type="number" name="estimated_words" value="{{ s.estimated_words }}" min="100" max="5000" class="form-control" style="max-width:160px;">
+              <button type="submit" class="btn btn-secondary btn-sm" style="align-self:flex-start;">Save scene</button>
+            </form>
+          </details>
         </div>
       {% endfor %}
     </div>
-  </div>
-{% endif %}
+  {% endif %}
+  <details>
+    <summary style="cursor:pointer;font-size:0.84rem;font-weight:650;color:var(--ink);">+ Add scene</summary>
+    <form method="post" style="margin-top:10px;display:flex;flex-direction:column;gap:8px;">
+      {% csrf_token %}
+      <input type="hidden" name="action" value="add_scene">
+      <input type="text" name="objective" placeholder="Scene objective" class="form-control" required>
+      <input type="text" name="conflict" placeholder="Conflict / tension" class="form-control">
+      <input type="number" name="estimated_words" value="500" min="100" max="5000" class="form-control" style="max-width:160px;">
+      <button type="submit" class="btn btn-primary btn-sm" style="align-self:flex-start;">Add scene</button>
+    </form>
+  </details>
+</div>
 {% endblock %}

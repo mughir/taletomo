@@ -46,6 +46,7 @@ from taletomo.generation.agent_helpers import (
     _is_duplicate_entity,
     _normalize_entity_name,
     audit_voice_and_pov_drift,
+    compute_readability_metrics,
     compute_word_count_directive,
     detect_repeated_phrases,
     format_quality_rubric_block,
@@ -229,7 +230,8 @@ class ManagerAgent:
             f"Chapter {chapter.chapter_number}: {chapter.title or 'Untitled'}\n"
             f"Configured quality threshold: {threshold}/10\n"
             f"Reader score: {reader_score}/10 (hook {reader_critique.get('hook_strength', '-')}, "
-            f"pacing {reader_critique.get('pacing', '-')}, payoff {reader_critique.get('emotional_payoff', '-')})\n"
+            f"pacing {reader_critique.get('pacing', '-')}, payoff {reader_critique.get('emotional_payoff', '-')}, "
+            f"readability {reader_critique.get('readability', '-')})\n"
             f"Reader weaknesses: {'; '.join(reader_critique.get('weaknesses') or []) or 'None'}\n"
             f"Editor warnings: {warnings_count} | Repeated phrases: {', '.join(repeated_phrases or []) or 'None'} | "
             f"Voice/POV flags: {'; '.join(voice_warnings or []) or 'None'}\n"
@@ -684,10 +686,110 @@ class ArchitectPlannerAgent:
 
 
 class ReaderCriticAgent:
-    """Evaluates a chapter draft from a reader's perspective for continuous improvement."""
+    """Evaluates a chapter draft via a configurable 1–3 persona Reader Panel plus readability metrics."""
 
     @staticmethod
+    def _review_single(
+        chapter: Chapter,
+        prose: str,
+        steering_note: str,
+        adapter: BaseProviderAdapter,
+        model_name: Optional[str],
+        readability_stats: Dict[str, Any],
+        persona: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        project = chapter.project
+        steering_block = f"\nAuthor Steering Direction:\n{steering_note.strip()}\n" if steering_note.strip() else ""
+        rubric_block = format_quality_rubric_block(project)
+
+        persona_block = ""
+        persona_label = "Default Reader"
+        sys_role = "You are a sharp, fair serial-fiction reader critic."
+        if persona:
+            p_name = str(persona.get("name") or "Reader").strip()
+            p_age = str(persona.get("age") or "").strip()
+            p_gender = str(persona.get("gender") or "").strip()
+            p_bg = str(persona.get("background") or "").strip()
+            p_traits = str(persona.get("personality") or "").strip()
+            demo = ", ".join(x for x in [p_gender, f"{p_age} years old" if p_age else "", p_bg] if x)
+            persona_label = f"{p_name} ({demo})" if demo else p_name
+            persona_block = (
+                f"\nYOUR READER PERSONA: {persona_label}\n"
+                f"Personality & Tastes: {p_traits or 'Expects engaging flow, clear prose, and rewarding stakes.'}\n"
+                "Judge the chapter strictly through this persona's eyes (what keeps YOU reading vs what makes YOU drop it).\n"
+            )
+            sys_role = f"You are {persona_label}. React honestly in character when scoring this chapter."
+
+        read_block = (
+            f"\nReadability Telemetry (measured): avg sentence {readability_stats['avg_sentence_words']} words, "
+            f"avg paragraph {readability_stats['avg_paragraph_words']} words, "
+            f"walls-of-text (>120w) {readability_stats['long_paragraph_count']}, "
+            f"baseline ease-of-read {readability_stats['ease_score']}/10.\n"
+        )
+
+        prompt = (
+            "TASK: READER_CRITIC_REVIEW\n"
+            f"Novel: {project.title} | Genre: {project.genre} | Tone: {project.tone}\n"
+            f"Chapter {chapter.chapter_number}: {chapter.title or 'Untitled'}\n"
+            f"{persona_block}"
+            f"{read_block}"
+            f"{steering_block}"
+            f"{rubric_block}\n"
+            "Read the chapter draft below and score BOTH story enjoyment and readability / easy-to-read clarity.\n"
+            "Return ONLY valid JSON with these exact keys:\n"
+            "{\n"
+            '  "score": <integer 1-10 overall satisfaction>,\n'
+            '  "hook_strength": <integer 1-10>,\n'
+            '  "pacing": <integer 1-10>,\n'
+            '  "emotional_payoff": <integer 1-10>,\n'
+            '  "readability": <integer 1-10 easy to read, clear flow, no walls of text>,\n'
+            '  "reaction": "<1 short sentence reaction in persona voice>",\n'
+            '  "strengths": [<1-3 short bullets>],\n'
+            '  "weaknesses": [<1-3 concrete issues to fix>],\n'
+            '  "revision_instructions": "<concise directive for the Editor to improve THIS chapter>",\n'
+            '  "next_chapter_note": "<1 sentence lesson to carry into the NEXT chapter>"\n'
+            "}\n\n"
+            "CHAPTER DRAFT:\n"
+            f"{prose}"
+        )
+
+        resp = adapter.generate_text(
+            prompt=prompt,
+            system_prompt=(
+                f"{sys_role} Score strictly (7 = solid publishable chapter, 8+ = compelling, <=6 = needs revision). "
+                "Always factor readability / clarity into your overall score. Respond with valid JSON only."
+            ),
+            model=model_name,
+            max_tokens=1500,
+            temperature=0.25 if persona else 0.2,
+            response_format={"type": "json_object"},
+        )
+        record_agent_usage(project, "reader", resp, chapter_number=chapter.chapter_number, adapter=adapter)
+        data = _extract_json_object(resp.content)
+
+        def _score(key: str, default: int = 7) -> int:
+            try:
+                return max(1, min(10, int(data.get(key, default))))
+            except (TypeError, ValueError):
+                return default
+
+        return {
+            "persona": persona_label,
+            "score": _score("score", 7),
+            "hook_strength": _score("hook_strength", 7),
+            "pacing": _score("pacing", 7),
+            "emotional_payoff": _score("emotional_payoff", 7),
+            "readability": _score("readability", readability_stats["ease_score"]),
+            "reaction": str(data.get("reaction") or "").strip(),
+            "strengths": [str(s) for s in (data.get("strengths") or [])][:4],
+            "weaknesses": [str(w) for w in (data.get("weaknesses") or [])][:4],
+            "revision_instructions": str(data.get("revision_instructions") or "").strip(),
+            "next_chapter_note": str(data.get("next_chapter_note") or "").strip(),
+        }
+
+    @classmethod
     def review(
+        cls,
         chapter: Chapter,
         prose: str,
         steering_note: str = "",
@@ -701,60 +803,56 @@ class ReaderCriticAgent:
         if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
             model_name = adapter.config.get_model_for_task("critique")
 
-        steering_block = f"\nAuthor Steering Direction:\n{steering_note.strip()}\n" if steering_note.strip() else ""
-        rubric_block = format_quality_rubric_block(project)
-        prompt = (
-            "TASK: READER_CRITIC_REVIEW\n"
-            f"Novel: {project.title} | Genre: {project.genre} | Tone: {project.tone}\n"
-            f"Chapter {chapter.chapter_number}: {chapter.title or 'Untitled'}\n"
-            f"{steering_block}"
-            f"{rubric_block}\n"
-            "Read the chapter draft below as an engaged, demanding web-novel reader.\n"
-            "Return ONLY valid JSON with these exact keys:\n"
-            "{\n"
-            '  "score": <integer 1-10 overall reader satisfaction>,\n'
-            '  "hook_strength": <integer 1-10>,\n'
-            '  "pacing": <integer 1-10>,\n'
-            '  "emotional_payoff": <integer 1-10>,\n'
-            '  "strengths": [<1-3 short bullets>],\n'
-            '  "weaknesses": [<1-3 concrete issues to fix>],\n'
-            '  "revision_instructions": "<concise directive for the Editor to improve THIS chapter>",\n'
-            '  "next_chapter_note": "<1 sentence lesson to carry into the NEXT chapter>"\n'
-            "}\n\n"
-            "CHAPTER DRAFT:\n"
-            f"{prose}"
-        )
+        readability_stats = compute_readability_metrics(prose)
+        raw_personas = getattr(project, "reader_personas", None) or []
+        active_personas = [
+            p for p in raw_personas
+            if isinstance(p, dict) and p.get("enabled", True) and (p.get("name") or p.get("personality") or p.get("background"))
+        ][:3]
 
-        resp = adapter.generate_text(
-            prompt=prompt,
-            system_prompt=(
-                "You are a sharp, fair serial-fiction reader critic. "
-                "Score strictly (7 = solid publishable chapter, 8+ = compelling, <=6 = needs revision). "
-                "Respond with valid JSON only."
-            ),
-            model=model_name,
-            max_tokens=1500,
-            temperature=0.2,
-            response_format={"type": "json_object"},
-        )
-        record_agent_usage(project, "reader", resp, chapter_number=chapter.chapter_number, adapter=adapter)
-        data = _extract_json_object(resp.content)
+        if not active_personas:
+            single = cls._review_single(chapter, prose, steering_note, adapter, model_name, readability_stats, persona=None)
+            single["readability_metrics"] = readability_stats
+            single["persona_reviews"] = []
+            return single
 
-        def _score(key: str, default: int = 7) -> int:
-            try:
-                return max(1, min(10, int(data.get(key, default))))
-            except (TypeError, ValueError):
-                return default
+        reviews: List[Dict[str, Any]] = [
+            cls._review_single(chapter, prose, steering_note, adapter, model_name, readability_stats, persona=p)
+            for p in active_personas
+        ]
+
+        def _avg(field: str) -> int:
+            return max(1, min(10, round(sum(r[field] for r in reviews) / len(reviews))))
+
+        def _dedupe(items: List[str], limit: int = 5) -> List[str]:
+            out: List[str] = []
+            seen = set()
+            for it in items:
+                s = str(it).strip()
+                if s and s.lower() not in seen:
+                    seen.add(s.lower())
+                    out.append(s)
+                if len(out) >= limit:
+                    break
+            return out
+
+        strengths = _dedupe([s for r in reviews for s in r.get("strengths") or []], limit=5)
+        weaknesses = _dedupe([w for r in reviews for w in r.get("weaknesses") or []], limit=5)
+        rev_notes = _dedupe([f"[{r['persona']}] {r['revision_instructions']}" for r in reviews if r.get("revision_instructions")], limit=3)
+        next_notes = _dedupe([r["next_chapter_note"] for r in reviews if r.get("next_chapter_note")], limit=2)
 
         return {
-            "score": _score("score", 7),
-            "hook_strength": _score("hook_strength", 7),
-            "pacing": _score("pacing", 7),
-            "emotional_payoff": _score("emotional_payoff", 7),
-            "strengths": [str(s) for s in (data.get("strengths") or [])][:4],
-            "weaknesses": [str(w) for w in (data.get("weaknesses") or [])][:4],
-            "revision_instructions": str(data.get("revision_instructions") or "").strip(),
-            "next_chapter_note": str(data.get("next_chapter_note") or "").strip(),
+            "score": _avg("score"),
+            "hook_strength": _avg("hook_strength"),
+            "pacing": _avg("pacing"),
+            "emotional_payoff": _avg("emotional_payoff"),
+            "readability": _avg("readability"),
+            "readability_metrics": readability_stats,
+            "strengths": strengths,
+            "weaknesses": weaknesses,
+            "revision_instructions": " | ".join(rev_notes),
+            "next_chapter_note": " ".join(next_notes),
+            "persona_reviews": reviews,
         }
 
 
@@ -1760,14 +1858,22 @@ class AutonomousNovelRunner:
                     adapter=critique_adapter,
                 )
                 weak_summary = "; ".join(critique.get("weaknesses") or [])
+                persona_lines = [
+                    f"• {pr['persona']}: {pr['score']}/10 (read {pr.get('readability', '-')}/10) — {pr.get('reaction') or '; '.join(pr.get('weaknesses') or [])[:100]}"
+                    for pr in (critique.get("persona_reviews") or [])
+                ]
+                detail_parts = []
+                if persona_lines:
+                    detail_parts.append("Panel:\n" + "\n".join(persona_lines))
+                detail_parts.append(f"Weaknesses: {weak_summary}" if weak_summary else "Looks strong!")
+                if critique.get("next_chapter_note"):
+                    detail_parts.append(f"Next-ch lesson: {critique.get('next_chapter_note')}")
                 cls.log_event(
                     project,
                     "reader",
-                    f"Score {critique['score']}/10 (hook {critique.get('hook_strength', '-')}, pacing {critique.get('pacing', '-')}, payoff {critique.get('emotional_payoff', '-')}).",
+                    f"Score {critique['score']}/10 (hook {critique.get('hook_strength', '-')}, pacing {critique.get('pacing', '-')}, payoff {critique.get('emotional_payoff', '-')}, read {critique.get('readability', '-')}).",
                     chapter_number=chapter.chapter_number,
-                    detail=(
-                        f"Weaknesses: {weak_summary}" if weak_summary else "Looks strong!"
-                    ) + (f"\nNext-ch lesson: {critique.get('next_chapter_note')}" if critique.get("next_chapter_note") else ""),
+                    detail="\n".join(detail_parts),
                 )
 
             if not run_editor:

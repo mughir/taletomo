@@ -38,6 +38,12 @@
                       <span class="badge badge-warning" style="font-size: 0.72rem;">⚠️ Dormant ({{ item.gap }} chs)</span>
                     {% endif %}
                     <span class="badge badge-subtle">{{ t.get_status_display }}</span>
+                    <form method="post" style="margin:0;" onsubmit="return confirm('Delete plot thread \'{{ t.title|escapejs }}\'?');">
+                      {% csrf_token %}
+                      <input type="hidden" name="action" value="delete">
+                      <input type="hidden" name="item_id" value="{{ t.id }}">
+                      <button type="submit" class="btn btn-quiet btn-sm" style="color:var(--danger);padding:2px 6px;">Delete</button>
+                    </form>
                   </div>
                 </div>
                 <p class="item-subtle">
@@ -52,6 +58,34 @@
                     {% endfor %}
                   </div>
                 {% endif %}
+                <details style="margin-top:8px;">
+                  <summary style="cursor:pointer;font-size:0.78rem;color:var(--primary);font-weight:600;">Edit thread</summary>
+                  <form method="post" style="margin-top:8px;display:flex;flex-direction:column;gap:8px;">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="edit">
+                    <input type="hidden" name="item_id" value="{{ t.id }}">
+                    <input type="text" name="title" value="{{ t.title }}" class="form-control" required>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                      <select name="category" class="form-control">
+                        <option value="promise" {% if t.category == 'promise' %}selected{% endif %}>Dramatic Promise</option>
+                        <option value="mystery" {% if t.category == 'mystery' %}selected{% endif %}>Mystery / Clue</option>
+                        <option value="debt" {% if t.category == 'debt' %}selected{% endif %}>Personal Debt</option>
+                        <option value="deadline" {% if t.category == 'deadline' %}selected{% endif %}>Impending Deadline</option>
+                      </select>
+                      <select name="status" class="form-control">
+                        <option value="open" {% if t.status == 'open' %}selected{% endif %}>Open</option>
+                        <option value="progressing" {% if t.status == 'progressing' %}selected{% endif %}>Progressing</option>
+                        <option value="resolved" {% if t.status == 'resolved' %}selected{% endif %}>Resolved</option>
+                        <option value="abandoned" {% if t.status == 'abandoned' %}selected{% endif %}>Abandoned</option>
+                      </select>
+                      <label class="autorun-field">Setup Ch <input type="number" name="setup_chapter" value="{{ t.setup_chapter }}" min="1" class="form-control"></label>
+                      <label class="autorun-field">Last Mentioned <input type="number" name="last_mentioned_chapter" value="{{ t.last_mentioned_chapter }}" min="1" class="form-control"></label>
+                      <label class="autorun-field">Payoff Ch <input type="number" name="payoff_chapter" value="{{ t.payoff_chapter|default:'' }}" min="1" class="form-control"></label>
+                      <label class="autorun-field">Dormancy Limit <input type="number" name="dormancy_threshold" value="{{ t.dormancy_threshold }}" min="1" class="form-control"></label>
+                    </div>
+                    <button type="submit" class="btn btn-secondary btn-sm">Save changes</button>
+                  </form>
+                </details>
               </div>
             {% endwith %}
           {% endfor %}

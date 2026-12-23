@@ -138,6 +138,11 @@ class Project(UUIDModel):
         blank=True,
         help_text="Optional rubric weights and pinned golden excerpt for Reader & Final QA.",
     )
+    reader_personas = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="Up to 3 custom reader agent personas (age, gender, background, personality) for panel scoring.",
+    )
     export_presets = models.JSONField(
         default=list,
         blank=True,

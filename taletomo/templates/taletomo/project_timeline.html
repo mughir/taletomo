@@ -24,12 +24,35 @@
             <div class="item-card is-brass">
               <div class="item-card-head">
                 <span class="item-title">{{ ev.title }}</span>
-                <span class="badge badge-subtle">Order: {{ ev.real_order }}</span>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <span class="badge badge-subtle">Order: {{ ev.real_order }}</span>
+                  <form method="post" style="margin:0;" onsubmit="return confirm('Delete timeline event \'{{ ev.title|escapejs }}\'?');">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="delete">
+                    <input type="hidden" name="item_id" value="{{ ev.id }}">
+                    <button type="submit" class="btn btn-quiet btn-sm" style="color:var(--danger);padding:2px 6px;">Delete</button>
+                  </form>
+                </div>
               </div>
-              <p class="item-subtle"><strong>Story time:</strong> {{ ev.story_time|default:"Undated" }}</p>
+              <p class="item-subtle"><strong>Story time:</strong> {{ ev.story_time_valid_from|default:"Undated" }}</p>
               {% if ev.description %}
                 <p class="item-meta">{{ ev.description }}</p>
               {% endif %}
+              <details style="margin-top:8px;">
+                <summary style="cursor:pointer;font-size:0.78rem;color:var(--primary);font-weight:600;">Edit event</summary>
+                <form method="post" style="margin-top:8px;display:flex;flex-direction:column;gap:8px;">
+                  {% csrf_token %}
+                  <input type="hidden" name="action" value="edit">
+                  <input type="hidden" name="item_id" value="{{ ev.id }}">
+                  <input type="text" name="title" value="{{ ev.title }}" class="form-control" required>
+                  <div style="display:grid;grid-template-columns:1fr 120px;gap:8px;">
+                    <input type="text" name="story_time" value="{{ ev.story_time_valid_from }}" placeholder="Story time" class="form-control">
+                    <input type="number" name="real_order" value="{{ ev.real_order }}" class="form-control">
+                  </div>
+                  <textarea name="description" rows="2" class="form-control">{{ ev.description }}</textarea>
+                  <button type="submit" class="btn btn-secondary btn-sm">Save changes</button>
+                </form>
+              </details>
             </div>
           {% endfor %}
         </div>

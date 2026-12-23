@@ -1230,3 +1230,216 @@ def test_researcher_uses_local_canon_anti_leakage_and_web_sources():
     assert "https://en.wikipedia.org/wiki/Customs" in final_prompt
     assert len(brief["sources"]) == 1
     assert brief["search_queries"] == ["harbor customs inspection", "19th century docks"]
+
+
+@pytest.mark.django_db
+def test_novel_settings_edit_and_bulk_apply_words():
+    from taletomo.planning.models import Chapter, ChapterPlan
+
+    owner = get_user_model().objects.create_user(username="set_owner", password="pw")
+    other = get_user_model().objects.create_user(username="set_other", password="pw")
+    project = PlanningService.create_project_with_scaffold(
+        owner=owner, title="Old Title", premise="Old premise.", target_chapters=4
+    )
+    ch1 = Chapter.objects.get(project=project, chapter_number=1)
+    ch1.status = Chapter.Status.LOCKED
+    ch1.save(update_fields=["status"])
+    p1, _ = ChapterPlan.objects.get_or_create(chapter=ch1, defaults={"target_words": 800})
+    p1.target_words = 800
+    p1.save()
+
+    ch2 = Chapter.objects.get(project=project, chapter_number=2)
+    ch2.status = Chapter.Status.PLANNED
+    ch2.save(update_fields=["status"])
+    p2, _ = ChapterPlan.objects.get_or_create(chapter=ch2, defaults={"target_words": 800})
+    p2.target_words = 800
+    p2.save()
+
+    c = Client()
+    c.force_login(owner)
+    assert c.get(reverse("taletomo:project_settings", args=[project.id])).status_code == 200
+    resp = c.post(
+        reverse("taletomo:project_settings", args=[project.id]),
+        {
+            "title": "New Title",
+            "premise": "New premise.",
+            "target_chapters": 120,
+            "target_words_per_chapter": 1500,
+            "tolerance_percent": 20,
+            "genre": "Sci-Fi",
+            "tone": "Tense",
+            "pov": "First Person",
+            "tense": "Present Tense",
+            "apply_to_uncommitted": "1",
+        },
+    )
+    assert resp.status_code == 302
+    project.refresh_from_db()
+    p1.refresh_from_db()
+    p2.refresh_from_db()
+    assert project.title == "New Title"
+    assert project.target_words_per_chapter == 1500
+    assert project.tolerance_percent == 20
+    assert p1.target_words == 800  # locked chapter untouched
+    assert p2.target_words == 1500  # uncommitted updated
+    assert p2.tolerance_percent == 20
+
+    # Cross-tenant blocked
+    c_other = Client()
+    c_other.force_login(other)
+    assert c_other.get(reverse("taletomo:project_settings", args=[project.id])).status_code == 404
+
+
+@pytest.mark.django_db
+def test_canon_edit_delete_and_chapter_plan_scenes():
+    from taletomo.canon.models import Faction, Location, PlotThread, TimelineEvent, WorldRule
+    from taletomo.planning.models import Chapter, ScenePlan
+
+    user = get_user_model().objects.create_user(username="crud_u", password="pw")
+    project = PlanningService.create_project_with_scaffold(
+        owner=user, title="CRUD Test", premise="Test", target_chapters=3
+    )
+    c = Client()
+    c.force_login(user)
+
+    # Location edit & delete
+    loc = Location.objects.create(project=project, name="Old Port", description="Old")
+    c.post(reverse("taletomo:project_locations", args=[project.id]), {"action": "edit", "item_id": str(loc.id), "name": "New Port", "description": "Updated", "region": "North"})
+    loc.refresh_from_db()
+    assert loc.name == "New Port"
+    c.post(reverse("taletomo:project_locations", args=[project.id]), {"action": "delete", "item_id": str(loc.id)})
+    assert not Location.objects.filter(id=loc.id).exists()
+
+    # Faction, Rule, Thread, Timeline edit
+    fac = Faction.objects.create(project=project, name="Red Guild")
+    c.post(reverse("taletomo:project_factions", args=[project.id]), {"action": "edit", "item_id": str(fac.id), "name": "Crimson Guild", "goals": "Win"})
+    fac.refresh_from_db()
+    assert fac.name == "Crimson Guild"
+
+    rule = WorldRule.objects.create(project=project, title="Law 1", rule_statement="Old law")
+    c.post(reverse("taletomo:project_rules", args=[project.id]), {"action": "edit", "item_id": str(rule.id), "title": "Law 1 Revised", "category": "tech", "rule_statement": "New law"})
+    rule.refresh_from_db()
+    assert rule.title == "Law 1 Revised"
+
+    th = PlotThread.objects.create(project=project, title="Old Mystery", setup_chapter=1)
+    c.post(reverse("taletomo:project_threads", args=[project.id]), {"action": "edit", "item_id": str(th.id), "title": "Solved Mystery", "status": "resolved", "setup_chapter": 1, "last_mentioned_chapter": 3, "payoff_chapter": 3, "dormancy_threshold": 8})
+    th.refresh_from_db()
+    assert th.title == "Solved Mystery"
+    assert th.status == "resolved"
+
+    ev = TimelineEvent.objects.create(project=project, title="Day 1", story_time_valid_from="Spring 1", real_order=1)
+    page_tl = c.get(reverse("taletomo:project_timeline", args=[project.id]))
+    assert "Spring 1" in page_tl.content.decode()
+    c.post(reverse("taletomo:project_timeline", args=[project.id]), {"action": "edit", "item_id": str(ev.id), "title": "Day 1 Rev", "story_time": "Spring 2", "real_order": 2})
+    ev.refresh_from_db()
+    assert ev.story_time_valid_from == "Spring 2"
+
+    # Chapter plan title, POV, tolerance & scene CRUD
+    ch1 = Chapter.objects.get(project=project, chapter_number=1)
+    c.post(
+        reverse("taletomo:chapter_plan", args=[project.id, ch1.id]),
+        {
+            "action": "save_contract",
+            "chapter_title": "Into the Fog",
+            "pov_character_name": "Elena",
+            "objectives": "Enter the harbor",
+            "required_beats": "Spot the beacon",
+            "target_words": 1800,
+            "tolerance_percent": 20,
+        },
+    )
+    ch1.refresh_from_db()
+    assert ch1.title == "Into the Fog"
+    assert ch1.pov_character_name == "Elena"
+    assert ch1.plan.target_words == 1800
+    assert ch1.plan.tolerance_percent == 20
+
+    c.post(reverse("taletomo:chapter_plan", args=[project.id, ch1.id]), {"action": "add_scene", "objective": "Dock arrival", "conflict": "Guard checkpoint", "estimated_words": 600})
+    scene = ScenePlan.objects.get(chapter_plan=ch1.plan, objective="Dock arrival")
+    c.post(reverse("taletomo:chapter_plan", args=[project.id, ch1.id]), {"action": "edit_scene", "scene_id": str(scene.id), "objective": "Dock infiltration", "conflict": "Searchlight", "estimated_words": 700})
+    scene.refresh_from_db()
+    assert scene.objective == "Dock infiltration"
+    c.post(reverse("taletomo:chapter_plan", args=[project.id, ch1.id]), {"action": "delete_scene", "scene_id": str(scene.id)})
+    assert not ScenePlan.objects.filter(id=scene.id).exists()
+
+
+@pytest.mark.django_db
+def test_readability_metrics_and_multi_persona_reader_panel():
+    from taletomo.generation.agent_helpers import compute_readability_metrics
+    from taletomo.generation.studio_agents import ReaderCriticAgent
+    from taletomo.planning.models import Chapter
+    from taletomo.providers.adapters import ProviderResponse
+
+    easy_prose = (
+        "She opened the door. The hallway was quiet.\n\n"
+        "\"You're late,\" he said.\n\n"
+        "\"Traffic was brutal.\" She tossed the keys onto the counter and exhaled."
+    )
+    dense_prose = " ".join(["convoluted"] * 160) + "."
+    easy_m = compute_readability_metrics(easy_prose)
+    dense_m = compute_readability_metrics(dense_prose)
+    assert easy_m["ease_score"] > dense_m["ease_score"]
+    assert dense_m["long_paragraph_count"] >= 1
+
+    user = get_user_model().objects.create_user(username="panel_u", password="pw")
+    project = PlanningService.create_project_with_scaffold(
+        owner=user, title="Panel Test", premise="Test", target_chapters=2
+    )
+    ch1 = Chapter.objects.get(project=project, chapter_number=1)
+
+    c = Client()
+    c.force_login(user)
+    c.post(
+        reverse("taletomo:project_autorun_settings", args=[project.id]),
+        {
+            "target_chapter": 5,
+            "quality_threshold": 8,
+            "max_revisions": 2,
+            "pause_every": 0,
+            "steering_note": "Keep snappy.",
+            "persona_1_enabled": "1",
+            "persona_1_name": "Leo",
+            "persona_1_age": "17",
+            "persona_1_gender": "Male",
+            "persona_1_background": "High school student",
+            "persona_1_personality": "Loves fast banter and hooks.",
+            "persona_2_enabled": "1",
+            "persona_2_name": "Nadia",
+            "persona_2_age": "29",
+            "persona_2_gender": "Female",
+            "persona_2_background": "Commuter",
+            "persona_2_personality": "Drops walls of text.",
+            "persona_3_enabled": "1",
+            "persona_3_name": "Ken",
+            "persona_3_age": "45",
+            "persona_3_gender": "Male",
+            "persona_3_background": "Editor",
+            "persona_3_personality": "Strict on clarity.",
+        },
+    )
+    project.refresh_from_db()
+    assert len(project.reader_personas) == 3
+
+    seen = []
+    responses = [
+        '{"score": 9, "hook_strength": 9, "pacing": 9, "emotional_payoff": 8, "readability": 9, "reaction": "Hooked fast!", "strengths": ["Fast banter"], "weaknesses": [], "revision_instructions": "", "next_chapter_note": "Keep tempo up."}',
+        '{"score": 7, "hook_strength": 7, "pacing": 7, "emotional_payoff": 7, "readability": 8, "reaction": "Smooth on mobile.", "strengths": ["Easy to read"], "weaknesses": ["Trim middle"], "revision_instructions": "Tighten middle.", "next_chapter_note": ""}',
+        '{"score": 8, "hook_strength": 8, "pacing": 8, "emotional_payoff": 8, "readability": 7, "reaction": "Solid clarity.", "strengths": ["Clear beats"], "weaknesses": ["Trim middle"], "revision_instructions": "Polish transitions.", "next_chapter_note": ""}',
+    ]
+
+    class _PanelAdapter:
+        def __init__(self):
+            self.config = type("Cfg", (), {"name": "P", "get_model_for_task": lambda *a: "m"})()
+
+        def generate_text(self, prompt="", **kwargs):
+            seen.append(prompt)
+            return ProviderResponse(content=responses[len(seen) - 1], model="m")
+
+    result = ReaderCriticAgent.review(ch1, easy_prose, adapter=_PanelAdapter())
+    assert len(seen) == 3
+    assert "Male, 17 years old, High school student" in seen[0]
+    assert "Readability Telemetry" in seen[0]
+    assert result["score"] == 8  # mean(9, 7, 8)
+    assert result["readability"] == 8  # mean(9, 8, 7)
+    assert len(result["persona_reviews"]) == 3
+    assert result["weaknesses"] == ["Trim middle"]  # deduplicated

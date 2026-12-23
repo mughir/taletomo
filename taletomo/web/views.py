@@ -733,6 +733,24 @@ def project_character_relationship_delete(request, project_id, relationship_id):
 def project_locations(request, project_id):
     project = get_object_or_404(Project, id=project_id, owner=request.user)
     if request.method == "POST":
+        action = (request.POST.get("action") or "add").strip()
+        if action == "delete":
+            loc = get_object_or_404(Location, id=request.POST.get("item_id"), project=project)
+            loc_name = loc.name
+            loc.delete()
+            messages.warning(request, f"Location '{loc_name}' deleted.")
+            return redirect("taletomo:project_locations", project_id=project.id)
+        if action == "edit":
+            loc = get_object_or_404(Location, id=request.POST.get("item_id"), project=project)
+            name = request.POST.get("name", "").strip()
+            if name:
+                loc.name = name
+                loc.description = request.POST.get("description", "").strip()
+                loc.travel_rules = request.POST.get("travel_rules", "").strip()
+                loc.region = request.POST.get("region", "").strip()
+                loc.save()
+                messages.success(request, f"Location '{loc.name}' updated.")
+            return redirect("taletomo:project_locations", project_id=project.id)
         name = request.POST.get("name", "").strip()
         desc = request.POST.get("description", "").strip()
         rules = request.POST.get("travel_rules", "").strip()
@@ -749,6 +767,23 @@ def project_locations(request, project_id):
 def project_factions(request, project_id):
     project = get_object_or_404(Project, id=project_id, owner=request.user)
     if request.method == "POST":
+        action = (request.POST.get("action") or "add").strip()
+        if action == "delete":
+            fac = get_object_or_404(Faction, id=request.POST.get("item_id"), project=project)
+            fac_name = fac.name
+            fac.delete()
+            messages.warning(request, f"Faction '{fac_name}' deleted.")
+            return redirect("taletomo:project_factions", project_id=project.id)
+        if action == "edit":
+            fac = get_object_or_404(Faction, id=request.POST.get("item_id"), project=project)
+            name = request.POST.get("name", "").strip()
+            if name:
+                fac.name = name
+                fac.goals = request.POST.get("goals", "").strip()
+                fac.resources = request.POST.get("resources", "").strip()
+                fac.save()
+                messages.success(request, f"Faction '{fac.name}' updated.")
+            return redirect("taletomo:project_factions", project_id=project.id)
         name = request.POST.get("name", "").strip()
         goals = request.POST.get("goals", "").strip()
         resources = request.POST.get("resources", "").strip()
@@ -770,6 +805,28 @@ def project_factions(request, project_id):
 def project_rules(request, project_id):
     project = get_object_or_404(Project, id=project_id, owner=request.user)
     if request.method == "POST":
+        action = (request.POST.get("action") or "add").strip()
+        if action == "delete":
+            rule = get_object_or_404(WorldRule, id=request.POST.get("item_id"), project=project)
+            r_title = rule.title
+            rule.delete()
+            messages.warning(request, f"World Rule '{r_title}' deleted.")
+            return redirect("taletomo:project_rules", project_id=project.id)
+        if action == "edit":
+            rule = get_object_or_404(WorldRule, id=request.POST.get("item_id"), project=project)
+            title = request.POST.get("title", "").strip()
+            stmt = request.POST.get("rule_statement", "").strip()
+            category = request.POST.get("category", rule.category)
+            if category not in WorldRule.Category.values:
+                category = rule.category
+            if title and stmt:
+                rule.title = title
+                rule.category = category
+                rule.rule_statement = stmt
+                rule.forbidden_violations = request.POST.get("forbidden_violations", "").strip()
+                rule.save()
+                messages.success(request, f"World Rule '{rule.title}' updated.")
+            return redirect("taletomo:project_rules", project_id=project.id)
         title = request.POST.get("title", "").strip()
         category = request.POST.get("category", WorldRule.Category.MAGIC)
         if category not in WorldRule.Category.values:
@@ -795,6 +852,36 @@ def project_rules(request, project_id):
 def project_threads(request, project_id):
     project = get_object_or_404(Project, id=project_id, owner=request.user)
     if request.method == "POST":
+        action = (request.POST.get("action") or "add").strip()
+        if action == "delete":
+            th = get_object_or_404(PlotThread, id=request.POST.get("item_id"), project=project)
+            t_title = th.title
+            th.delete()
+            messages.warning(request, f"Plot Thread '{t_title}' deleted.")
+            return redirect("taletomo:project_threads", project_id=project.id)
+        if action == "edit":
+            th = get_object_or_404(PlotThread, id=request.POST.get("item_id"), project=project)
+            title = request.POST.get("title", "").strip()
+            if title:
+                th.title = title
+                cat = request.POST.get("category", th.category)
+                if cat in PlotThread.Category.values:
+                    th.category = cat
+                st = request.POST.get("status", th.status)
+                if st in PlotThread.Status.values:
+                    th.status = st
+                for nf in ("setup_chapter", "last_mentioned_chapter", "payoff_chapter", "dormancy_threshold"):
+                    raw_v = (request.POST.get(nf) or "").strip()
+                    if raw_v:
+                        try:
+                            setattr(th, nf, max(1, int(raw_v)))
+                        except ValueError:
+                            pass
+                    elif nf == "payoff_chapter":
+                        th.payoff_chapter = None
+                th.save()
+                messages.success(request, f"Plot Thread '{th.title}' updated.")
+            return redirect("taletomo:project_threads", project_id=project.id)
         title = request.POST.get("title", "").strip()
         cat = request.POST.get("category", PlotThread.Category.PROMISE)
         if cat not in PlotThread.Category.values:
@@ -916,6 +1003,27 @@ def project_threads_matrix(request, project_id):
 def project_timeline(request, project_id):
     project = get_object_or_404(Project, id=project_id, owner=request.user)
     if request.method == "POST":
+        action = (request.POST.get("action") or "add").strip()
+        if action == "delete":
+            ev = get_object_or_404(TimelineEvent, id=request.POST.get("item_id"), project=project)
+            e_title = ev.title
+            ev.delete()
+            messages.warning(request, f"Timeline event '{e_title}' deleted.")
+            return redirect("taletomo:project_timeline", project_id=project.id)
+        if action == "edit":
+            ev = get_object_or_404(TimelineEvent, id=request.POST.get("item_id"), project=project)
+            title = request.POST.get("title", "").strip()
+            if title:
+                ev.title = title
+                ev.story_time_valid_from = request.POST.get("story_time", "").strip()
+                try:
+                    ev.real_order = int(request.POST.get("real_order", ev.real_order))
+                except (TypeError, ValueError):
+                    pass
+                ev.description = request.POST.get("description", "").strip()
+                ev.save()
+                messages.success(request, f"Timeline event '{ev.title}' updated.")
+            return redirect("taletomo:project_timeline", project_id=project.id)
         title = request.POST.get("title", "").strip()
         story_time = request.POST.get("story_time", "").strip()
         try:
@@ -982,20 +1090,68 @@ def chapter_plan(request, project_id, chapter_id):
             messages.error(request, "Chapter is locked. Contracts for committed canon cannot be modified.")
             return redirect("taletomo:chapter_plan", project_id=project.id, chapter_id=chapter.id)
 
+        action = (request.POST.get("action") or "save_contract").strip()
+        if action == "add_scene":
+            objective = (request.POST.get("objective") or "").strip()
+            if objective:
+                next_order = (plan.scenes.order_by("-scene_order").values_list("scene_order", flat=True).first() or 0) + 1
+                try:
+                    est_words = max(100, min(5000, int(request.POST.get("estimated_words") or 500)))
+                except (TypeError, ValueError):
+                    est_words = 500
+                ScenePlan.objects.create(
+                    chapter_plan=plan,
+                    scene_order=next_order,
+                    objective=objective,
+                    conflict=(request.POST.get("conflict") or "").strip(),
+                    estimated_words=est_words,
+                )
+                messages.success(request, f"Added Scene {next_order}.")
+            return redirect("taletomo:chapter_plan", project_id=project.id, chapter_id=chapter.id)
+        if action == "edit_scene":
+            scene = get_object_or_404(ScenePlan, id=request.POST.get("scene_id"), chapter_plan=plan)
+            objective = (request.POST.get("objective") or "").strip()
+            if objective:
+                scene.objective = objective
+                scene.conflict = (request.POST.get("conflict") or "").strip()
+                try:
+                    scene.estimated_words = max(100, min(5000, int(request.POST.get("estimated_words") or scene.estimated_words)))
+                except (TypeError, ValueError):
+                    pass
+                scene.save()
+                messages.success(request, f"Updated Scene {scene.scene_order}.")
+            return redirect("taletomo:chapter_plan", project_id=project.id, chapter_id=chapter.id)
+        if action == "delete_scene":
+            scene = get_object_or_404(ScenePlan, id=request.POST.get("scene_id"), chapter_plan=plan)
+            s_num = scene.scene_order
+            scene.delete()
+            messages.warning(request, f"Deleted Scene {s_num}.")
+            return redirect("taletomo:chapter_plan", project_id=project.id, chapter_id=chapter.id)
+
+        if "chapter_title" in request.POST:
+            chapter.title = (request.POST.get("chapter_title") or "").strip()[:200]
+        if "pov_character_name" in request.POST:
+            chapter.pov_character_name = (request.POST.get("pov_character_name") or "").strip()[:100]
+
         objectives_raw = request.POST.get("objectives", "")
         beats_raw = request.POST.get("required_beats", "")
         prohibited_raw = request.POST.get("prohibited_outcomes", "")
         continuity_raw = request.POST.get("continuity_requirements", "")
         try:
-            target_words = int(request.POST.get("target_words", project.target_words_per_chapter))
+            target_words = max(300, min(10000, int(request.POST.get("target_words", project.target_words_per_chapter))))
         except (TypeError, ValueError):
             target_words = project.target_words_per_chapter
+        try:
+            tolerance = max(5, min(50, int(request.POST.get("tolerance_percent", plan.tolerance_percent))))
+        except (TypeError, ValueError):
+            tolerance = plan.tolerance_percent
 
         plan.objectives = [line.strip() for line in objectives_raw.split("\n") if line.strip()]
         plan.required_beats = [line.strip() for line in beats_raw.split("\n") if line.strip()]
         plan.prohibited_outcomes = [line.strip() for line in prohibited_raw.split("\n") if line.strip()]
         plan.continuity_requirements = [line.strip() for line in continuity_raw.split("\n") if line.strip()]
         plan.target_words = target_words
+        plan.tolerance_percent = tolerance
 
         validation_errors = PlanningService.validate_chapter_contract(plan)
         if validation_errors:
@@ -1007,7 +1163,7 @@ def chapter_plan(request, project_id, chapter_id):
 
             if chapter.status in (Chapter.Status.UNPLANNED, Chapter.Status.PLANNED):
                 chapter.status = Chapter.Status.PLANNED
-                chapter.save(update_fields=["status"])
+            chapter.save(update_fields=["title", "pov_character_name", "status", "updated_at"])
 
             messages.success(request, f"Chapter {chapter.chapter_number} contract updated and approved.")
             return redirect("taletomo:chapter_plan", project_id=project.id, chapter_id=chapter.id)
@@ -2186,5 +2342,6 @@ from taletomo.web.studio_views import (  # noqa: E402,F401
     project_autorun_logs_export,
     project_health,
     project_memory,
+    project_settings,
     project_studio,
 )

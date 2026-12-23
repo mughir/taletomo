@@ -22,11 +22,32 @@
         <div class="stack">
           {% for loc in locations %}
             <div class="item-card is-brass">
-              <h3 class="item-title">{{ loc.name }}</h3>
+              <div class="item-card-head">
+                <h3 class="item-title" style="margin:0;">{{ loc.name }}</h3>
+                <form method="post" style="margin:0;" onsubmit="return confirm('Delete location \'{{ loc.name|escapejs }}\'?');">
+                  {% csrf_token %}
+                  <input type="hidden" name="action" value="delete">
+                  <input type="hidden" name="item_id" value="{{ loc.id }}">
+                  <button type="submit" class="btn btn-quiet btn-sm" style="color:var(--danger);padding:2px 6px;">Delete</button>
+                </form>
+              </div>
               <p class="item-meta">{{ loc.description }}</p>
               {% if loc.travel_rules %}
                 <p class="item-subtle"><strong>Travel rules:</strong> {{ loc.travel_rules }}</p>
               {% endif %}
+              <details style="margin-top:8px;">
+                <summary style="cursor:pointer;font-size:0.78rem;color:var(--primary);font-weight:600;">Edit location</summary>
+                <form method="post" style="margin-top:8px;display:flex;flex-direction:column;gap:8px;">
+                  {% csrf_token %}
+                  <input type="hidden" name="action" value="edit">
+                  <input type="hidden" name="item_id" value="{{ loc.id }}">
+                  <input type="text" name="name" value="{{ loc.name }}" class="form-control" required>
+                  <input type="text" name="region" value="{{ loc.region }}" placeholder="Region" class="form-control">
+                  <textarea name="description" rows="2" class="form-control">{{ loc.description }}</textarea>
+                  <input type="text" name="travel_rules" value="{{ loc.travel_rules }}" placeholder="Travel rules" class="form-control">
+                  <button type="submit" class="btn btn-secondary btn-sm">Save changes</button>
+                </form>
+              </details>
             </div>
           {% endfor %}
         </div>

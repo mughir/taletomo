@@ -24,6 +24,12 @@
             <div class="item-card">
               <div class="item-card-head">
                 <span class="item-title">{{ f.name }}</span>
+                <form method="post" style="margin:0;" onsubmit="return confirm('Delete faction \'{{ f.name|escapejs }}\'?');">
+                  {% csrf_token %}
+                  <input type="hidden" name="action" value="delete">
+                  <input type="hidden" name="item_id" value="{{ f.id }}">
+                  <button type="submit" class="btn btn-quiet btn-sm" style="color:var(--danger);padding:2px 6px;">Delete</button>
+                </form>
               </div>
               {% if f.ideology %}
                 <p class="item-meta"><strong>Ideology:</strong> {{ f.ideology }}</p>
@@ -34,6 +40,18 @@
               {% if f.resources %}
                 <p class="item-subtle"><strong>Resources:</strong> {{ f.resources }}</p>
               {% endif %}
+              <details style="margin-top:8px;">
+                <summary style="cursor:pointer;font-size:0.78rem;color:var(--primary);font-weight:600;">Edit faction</summary>
+                <form method="post" style="margin-top:8px;display:flex;flex-direction:column;gap:8px;">
+                  {% csrf_token %}
+                  <input type="hidden" name="action" value="edit">
+                  <input type="hidden" name="item_id" value="{{ f.id }}">
+                  <input type="text" name="name" value="{{ f.name }}" class="form-control" required>
+                  <textarea name="goals" rows="2" placeholder="Goals" class="form-control">{{ f.goals }}</textarea>
+                  <input type="text" name="resources" value="{{ f.resources }}" placeholder="Resources" class="form-control">
+                  <button type="submit" class="btn btn-secondary btn-sm">Save changes</button>
+                </form>
+              </details>
             </div>
           {% endfor %}
         </div>

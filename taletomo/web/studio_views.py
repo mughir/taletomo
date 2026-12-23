@@ -188,6 +188,19 @@ def project_studio(request, project_id):
     rubric = dict(project.quality_rubric or {})
     rubric_weights = dict(rubric.get("weights") or {})
     last_revision = (project.auto_run_last_feedback or {}).get("last_revision") or None
+    existing_personas = list(project.reader_personas or [])[:3]
+    persona_slots = []
+    for idx in range(3):
+        p = existing_personas[idx] if idx < len(existing_personas) and isinstance(existing_personas[idx], dict) else {}
+        persona_slots.append({
+            "idx": idx + 1,
+            "enabled": bool(p.get("enabled", False)) if p else False,
+            "name": p.get("name", ""),
+            "age": p.get("age", ""),
+            "gender": p.get("gender", ""),
+            "background": p.get("background", ""),
+            "personality": p.get("personality", ""),
+        })
     context = {
         "project": project,
         "approved_count": approved_count,
@@ -197,6 +210,7 @@ def project_studio(request, project_id):
         "telemetry": telemetry,
         "providers": providers,
         "role_provider_rows": role_provider_rows,
+        "persona_slots": persona_slots,
         "rubric": {
             "hook": rubric_weights.get("hook", ""),
             "pacing": rubric_weights.get("pacing", ""),
@@ -326,6 +340,69 @@ def project_health(request, project_id):
             "threshold": threshold,
         },
     )
+
+
+@login_required
+def project_settings(request, project_id):
+    """Full editable Novel Settings form (title, premise, word targets, POV, tense, tags, boundaries)."""
+    project = get_object_or_404(Project, id=project_id, owner=request.user)
+    if request.method == "POST":
+        title = (request.POST.get("title") or "").strip()[:200]
+        premise = (request.POST.get("premise") or "").strip()
+        if not title or not premise:
+            messages.error(request, "Title and premise are required.")
+            return redirect("taletomo:project_settings", project_id=project.id)
+
+        project.title = title
+        project.premise = premise
+        try:
+            project.target_chapters = max(1, min(4000, int(request.POST.get("target_chapters") or project.target_chapters)))
+        except (TypeError, ValueError):
+            pass
+        try:
+            project.target_words_per_chapter = max(
+                300, min(10000, int(request.POST.get("target_words_per_chapter") or project.target_words_per_chapter))
+            )
+        except (TypeError, ValueError):
+            pass
+        try:
+            project.tolerance_percent = max(5, min(50, int(request.POST.get("tolerance_percent") or project.tolerance_percent)))
+        except (TypeError, ValueError):
+            pass
+
+        for field, max_len in (
+            ("genre", 100),
+            ("subgenre", 100),
+            ("audience", 100),
+            ("tone", 100),
+            ("language", 50),
+            ("prose_language", 50),
+            ("pov", 50),
+            ("tense", 30),
+            ("pacing", 50),
+            ("protagonist_type", 200),
+            ("novel_tags", 300),
+        ):
+            if field in request.POST:
+                setattr(project, field, (request.POST.get(field) or "").strip()[:max_len])
+        if "content_boundaries" in request.POST:
+            project.content_boundaries = (request.POST.get("content_boundaries") or "").strip()
+        project.save()
+
+        updated_plans = 0
+        if request.POST.get("apply_to_uncommitted") == "1":
+            from taletomo.planning.models import ChapterPlan
+            updated_plans = ChapterPlan.objects.filter(chapter__project=project).exclude(
+                chapter__status__in=[Chapter.Status.APPROVED, Chapter.Status.LOCKED]
+            ).update(
+                target_words=project.target_words_per_chapter,
+                tolerance_percent=project.tolerance_percent,
+            )
+        note = f" Updated {updated_plans} uncommitted chapter plan(s)." if updated_plans else ""
+        messages.success(request, f"Novel settings saved ({project.target_words_per_chapter} words/ch, ±{project.tolerance_percent}%).{note}")
+        return redirect("taletomo:project_overview", project_id=project.id)
+
+    return render(request, "taletomo/project_settings.html", {"project": project})
 
 
 @login_required
@@ -602,8 +679,57 @@ def project_autorun_settings(request, project_id):
             "avoid_note": (request.POST.get("rubric_avoid_note") or "").strip()[:400],
         }
 
+    # Save optional target words per chapter / tolerance right from Studio Direction
+    if "target_words_per_chapter" in request.POST:
+        try:
+            tw = max(300, min(10000, int(request.POST.get("target_words_per_chapter") or project.target_words_per_chapter)))
+            project.target_words_per_chapter = tw
+        except (TypeError, ValueError):
+            pass
+    if "tolerance_percent" in request.POST:
+        try:
+            tol = max(5, min(50, int(request.POST.get("tolerance_percent") or project.tolerance_percent)))
+            project.tolerance_percent = tol
+        except (TypeError, ValueError):
+            pass
+    if request.POST.get("apply_words_to_uncommitted") == "1":
+        from taletomo.planning.models import ChapterPlan
+        ChapterPlan.objects.filter(chapter__project=project).exclude(
+            chapter__status__in=[Chapter.Status.APPROVED, Chapter.Status.LOCKED]
+        ).update(target_words=project.target_words_per_chapter, tolerance_percent=project.tolerance_percent)
+
+    # Save optional 1–3 Reader Panel personas
+    has_persona_fields = any(f"persona_{i}_name" in request.POST for i in (1, 2, 3))
+    if has_persona_fields:
+        personas = []
+        for i in (1, 2, 3):
+            name = (request.POST.get(f"persona_{i}_name") or "").strip()[:80]
+            bg = (request.POST.get(f"persona_{i}_background") or "").strip()[:100]
+            traits = (request.POST.get(f"persona_{i}_personality") or "").strip()[:300]
+            if not (name or bg or traits):
+                continue
+            age_raw = (request.POST.get(f"persona_{i}_age") or "").strip()
+            age_val = ""
+            if age_raw:
+                try:
+                    age_val = max(8, min(110, int(age_raw)))
+                except ValueError:
+                    age_val = ""
+            personas.append({
+                "id": f"r{i}",
+                "enabled": request.POST.get(f"persona_{i}_enabled") == "1",
+                "name": name or f"Reader {i}",
+                "age": age_val,
+                "gender": (request.POST.get(f"persona_{i}_gender") or "").strip()[:40],
+                "background": bg,
+                "personality": traits,
+            })
+        project.reader_personas = personas[:3]
+
     project.auto_run_steering_note = request.POST.get("steering_note", "").strip()
     update_fields = [
+        "target_words_per_chapter",
+        "tolerance_percent",
         "auto_run_target_chapter",
         "auto_run_quality_threshold",
         "auto_run_max_revisions",
@@ -617,6 +743,8 @@ def project_autorun_settings(request, project_id):
         update_fields.append("auto_run_role_providers")
     if has_rubric_fields:
         update_fields.append("quality_rubric")
+    if has_persona_fields:
+        update_fields.append("reader_personas")
     project.save(update_fields=update_fields)
     messages.success(request, "Auto-Run settings and Author Direction saved.")
     return redirect("taletomo:project_studio", project_id=project.id)

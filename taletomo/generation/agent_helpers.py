@@ -229,6 +229,54 @@ class _ManagerQASchema(BaseModel):
     upgrade_directive: str = ""
 
 
+def compute_readability_metrics(prose: str) -> Dict[str, Any]:
+    """Deterministic readability & pacing metrics (zero LLM cost) for Reader Critic scoring."""
+    text = (prose or "").strip()
+    if not text:
+        return {
+            "word_count": 0,
+            "avg_sentence_words": 0.0,
+            "avg_paragraph_words": 0.0,
+            "long_paragraph_count": 0,
+            "long_sentence_ratio": 0.0,
+            "ease_score": 5,
+        }
+
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip() and p.strip() != "* * *"]
+    words = re.findall(r"[A-Za-z0-9']+", text)
+    word_count = len(words)
+    sentences = [s.strip() for s in re.split(r"[.!?]+(?:\s+|$)", text) if len(s.strip().split()) >= 2]
+    sent_lengths = [len(re.findall(r"[A-Za-z0-9']+", s)) for s in sentences] or [word_count]
+    para_lengths = [len(re.findall(r"[A-Za-z0-9']+", p)) for p in paragraphs] or [word_count]
+
+    avg_sent = round(sum(sent_lengths) / max(1, len(sent_lengths)), 1)
+    avg_para = round(sum(para_lengths) / max(1, len(para_lengths)), 1)
+    long_paras = sum(1 for n in para_lengths if n > 120)
+    long_sents = sum(1 for n in sent_lengths if n > 30)
+    long_sent_ratio = round(long_sents / max(1, len(sent_lengths)), 2)
+
+    # Start at 10 and gently penalize walls of text and overly dense sentences
+    score = 10.0
+    if avg_sent > 22:
+        score -= min(2.5, (avg_sent - 22) * 0.15)
+    elif avg_sent < 6:
+        score -= 0.8
+    if avg_para > 95:
+        score -= min(2.0, (avg_para - 95) * 0.025)
+    score -= min(2.0, long_paras * 0.6)
+    score -= min(1.5, long_sent_ratio * 3.0)
+    ease_score = max(1, min(10, round(score)))
+
+    return {
+        "word_count": word_count,
+        "avg_sentence_words": avg_sent,
+        "avg_paragraph_words": avg_para,
+        "long_paragraph_count": long_paras,
+        "long_sentence_ratio": long_sent_ratio,
+        "ease_score": ease_score,
+    }
+
+
 def format_quality_rubric_block(project) -> str:
     """Formats optional author-calibrated quality rubric weights & golden excerpt for Reader/QA."""
     rubric = getattr(project, "quality_rubric", None) or {}
