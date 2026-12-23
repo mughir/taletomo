@@ -152,6 +152,7 @@ class ManagerAgent:
             "- editor: continuity, POV/tense, repetition audit & revision loop\n"
             "- reader: score engagement, pacing, hook & generate next-chapter lesson\n"
             "- steward: update Story Ledger, relationships, wounds & promote new entities\n\n"
+            "IMPORTANT: If `Has existing draft: True`, do NOT include `writer` — resume straight at `editor` → `reader` → `steward` so existing drafts and revisions are never discarded.\n"
             "Decide the best ordered list of agents to dispatch for THIS chapter and give a 1-sentence rationale.\n"
             "Return ONLY valid JSON:\n"
             '{"rationale": "<why this order>", "steps": ["researcher", "architect", "writer", "editor", "reader", "steward"], "research_focus": "<topic for researcher if included>"}'
@@ -2123,9 +2124,16 @@ class AutonomousNovelRunner:
                 )
         cls._inject_steering_into_plan(chapter, project.auto_run_steering_note)
 
-        # 3. WRITER AGENT: draft chapter via GenerationPipeline
+        # 3. WRITER AGENT: draft ONLY when no active draft exists (never discard progress on resume!)
         draft = existing_draft
-        if "writer" in steps or not has_draft:
+        if has_draft:
+            cls.log_event(
+                project,
+                "writer",
+                f"Resuming Chapter {chapter.chapter_number} from existing draft v{draft.version_number} ({draft.word_count} words) — skipping fresh redraft.",
+                chapter_number=chapter.chapter_number,
+            )
+        else:
             project.auto_run_last_feedback = {
                 **(project.auto_run_last_feedback or {}),
                 "chapter_number": chapter.chapter_number,
@@ -2194,6 +2202,15 @@ class AutonomousNovelRunner:
         max_escalations = 3
 
         attempt = 0
+        prev_fb = project.auto_run_last_feedback or {}
+        if has_draft and unlimited_revs and prev_fb.get("chapter_number") == chapter.chapter_number:
+            try:
+                saved_rev = int(prev_fb.get("revision") or 0)
+                if saved_rev > 0:
+                    attempt = saved_rev
+                    revisions_done = saved_rev
+            except (TypeError, ValueError):
+                pass
         while (run_editor or run_reader):
             if cls._should_stop(project.id):
                 break
