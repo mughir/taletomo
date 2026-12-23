@@ -59,3 +59,21 @@ def reap_stale_jobs_task():
             result.failed_unknown_outcome,
             result.failed_post_provider,
         )
+
+
+@shared_task(bind=True, max_retries=0, ignore_result=True)
+def run_autorun_batch_task(self, project_id: str, user_id: int):
+    """Queue-backed Celery task executing autonomous multi-agent chapter generation."""
+    from taletomo.generation.studio_agents import AutonomousNovelRunner
+    from taletomo.planning.models import Project
+
+    proj = Project.objects.filter(id=project_id).only("auto_run_status", "auto_run_stop_requested").first()
+    if not proj:
+        logger.warning("run_autorun_batch_task: project %s not found.", project_id)
+        return
+    if proj.auto_run_stop_requested or proj.auto_run_status != Project.AutoRunStatus.RUNNING:
+        logger.info("run_autorun_batch_task: project %s is not RUNNING (%s); skipping.", project_id, proj.auto_run_status)
+        return
+
+    logger.info("run_autorun_batch_task starting for project %s (task=%s)", project_id, self.request.id)
+    AutonomousNovelRunner.run_batch(project_id=str(project_id), user_id=int(user_id))

@@ -3,10 +3,13 @@
 {% block title %}Tomo's Memory (Story Bible) — {{ project.title }}{% endblock %}
 
 {% block content %}
-<header class="page-head">
-  <p class="eyebrow-pill">Tomo’s memory</p>
-  <h1>Series Bible &amp; World Lore</h1>
-  <p>Canonical worldbuilding, reader promises, tone anchors, and style constraints for {{ project.title }}.</p>
+<header class="page-head" style="display:flex;justify-content:space-between;align-items:flex-end;gap:14px;flex-wrap:wrap;">
+  <div>
+    <p class="eyebrow-pill">Tomo’s memory</p>
+    <h1>Series Bible &amp; World Lore</h1>
+    <p>Canonical worldbuilding, reader promises, tone anchors, and style constraints for {{ project.title }}.</p>
+  </div>
+  <a href="{% url 'taletomo:project_memory' project.id %}" class="btn btn-secondary btn-sm">Arc Summaries &amp; Ledger →</a>
 </header>
 
 {% include "taletomo/_project_subnav.html" with active_tab="bible" %}

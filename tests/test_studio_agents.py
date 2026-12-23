@@ -520,3 +520,585 @@ def test_security_open_redirect_blocked_and_dotted_key_redacted():
     assert resp.status_code == 302
     assert "evil.example" not in resp["Location"]
     assert f"/projects/{project.id}/studio/" in resp["Location"]
+
+
+@pytest.mark.django_db
+def test_agent_usage_aggregates_into_true_caps_and_telemetry():
+    from decimal import Decimal
+    from taletomo.generation.models import GenerationJob
+    from taletomo.generation.studio_agents import AutonomousNovelRunner, ReaderCriticAgent
+    from taletomo.planning.models import AgentUsage, Chapter, Project
+    from taletomo.providers.adapters import ProviderResponse
+
+    class _UsageAdapter:
+        def __init__(self):
+            self.config = type("Cfg", (), {"name": "TestProvider", "get_model_for_task": lambda *a: "test-m"})()
+
+        def generate_text(self, **kwargs):
+            return ProviderResponse(
+                content='{"score": 8, "hook_strength": 8, "pacing": 8, "emotional_payoff": 8, "strengths": ["ok"], "weaknesses": [], "revision_instructions": "", "next_chapter_note": ""}',
+                prompt_tokens=120,
+                completion_tokens=80,
+                total_tokens=200,
+                cost_usd=Decimal("0.0150"),
+                model="test-m",
+            )
+
+    user = get_user_model().objects.create_user(username="usage_u", password="pw")
+    project = PlanningService.create_project_with_scaffold(
+        owner=user, title="Usage Ledger Test", premise="Test", target_chapters=2
+    )
+    ch1 = Chapter.objects.get(project=project, chapter_number=1)
+
+    GenerationJob.objects.create(
+        project=project,
+        user=user,
+        job_type="chapter_draft",
+        idempotency_key="usage-writer-1",
+        confirmed_tokens=500,
+        confirmed_cost=Decimal("0.0200"),
+    )
+    ReaderCriticAgent.review(chapter=ch1, prose="Some prose.", adapter=_UsageAdapter())
+
+    assert AgentUsage.objects.filter(project=project, role="reader").count() == 1
+    summary = AutonomousNovelRunner.get_project_usage_summary(project)
+    assert summary["writer_tokens"] == 500
+    assert summary["agent_tokens"] == 200
+    assert summary["total_tokens"] == 700
+    assert abs(summary["total_cost_usd"] - 0.035) < 1e-6
+    roles = {r["role"]: r["tokens"] for r in summary["by_role"]}
+    assert roles["writer"] == 500
+    assert roles["reader"] == 200
+
+    # Combined tokens (700) >= cap (650), even though writer alone (500) < 650
+    project.auto_run_token_limit = 650
+    project.auto_run_status = Project.AutoRunStatus.RUNNING
+    project.save(update_fields=["auto_run_token_limit", "auto_run_status"])
+    AutonomousNovelRunner.run_batch(str(project.id), user.id)
+    project.refresh_from_db()
+    assert project.auto_run_status == Project.AutoRunStatus.PAUSED
+    assert "incl. agents" in project.auto_run_error
+
+
+def test_openai_adapter_retry_after_and_503_backoff(monkeypatch):
+    import httpx
+    from taletomo.providers.adapters import OpenAICompatibleAdapter
+    from taletomo.providers.models import ProviderConfig, ProviderType
+
+    sleeps = []
+    monkeypatch.setattr("taletomo.providers.adapters.time.sleep", lambda s: sleeps.append(s))
+
+    attempts = {"n": 0}
+
+    def handler(request):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return httpx.Response(429, headers={"Retry-After": "3"}, text="rate limited")
+        if attempts["n"] == 2:
+            return httpx.Response(503, text="service unavailable")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "Success!"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+            },
+        )
+
+    cfg = ProviderConfig(
+        name="MockHTTP",
+        provider_type=ProviderType.OPENAI_COMPATIBLE,
+        endpoint_url="https://api.openai.com/v1",
+        default_drafting_model="gpt-4o-mini",
+    )
+    adapter = OpenAICompatibleAdapter(
+        cfg,
+        transport=httpx.MockTransport(handler),
+        retry_backoff_seconds=1.0,
+        max_retries=3,
+    )
+    resp = adapter.generate_text(prompt="hi")
+    assert resp.content == "Success!"
+    assert attempts["n"] == 3
+    assert sleeps[0] == 3.0
+    assert 2.0 <= sleeps[1] <= 2.5
+
+
+@pytest.mark.django_db
+def test_fallback_provider_adapter_and_role_provider_ownership():
+    from taletomo.providers.adapters import FallbackProviderAdapter, ProviderGateway, ProviderResponse
+    from taletomo.providers.models import ProviderConfig, ProviderType
+
+    owner = get_user_model().objects.create_user(username="fb_owner", password="pw")
+    other = get_user_model().objects.create_user(username="fb_other", password="pw")
+    project = PlanningService.create_project_with_scaffold(
+        owner=owner, title="Failover Test", premise="Test", target_chapters=2
+    )
+    p1 = ProviderConfig.objects.create(
+        user=owner, name="Primary", provider_type=ProviderType.FAKE, is_default=True, is_active=True
+    )
+    p2 = ProviderConfig.objects.create(
+        user=owner, name="Backup", provider_type=ProviderType.FAKE, is_default=False, is_active=True
+    )
+    foreign = ProviderConfig.objects.create(
+        user=other, name="Foreign", provider_type=ProviderType.FAKE, is_default=True, is_active=True
+    )
+
+    class _BoomAdapter:
+        def __init__(self, cfg):
+            self.config = cfg
+
+        def generate_text(self, **kwargs):
+            raise RuntimeError("primary down")
+
+    class _OkAdapter:
+        def __init__(self, cfg):
+            self.config = cfg
+
+        def generate_text(self, **kwargs):
+            return ProviderResponse(content="from backup", model="backup-m")
+
+    fb = FallbackProviderAdapter([_BoomAdapter(p1), _OkAdapter(p2)], task="planning")
+    out = fb.generate_text(prompt="test")
+    assert out.content == "from backup"
+    assert fb.last_used_config.id == p2.id
+
+    # Owner UI settings POST ignores foreign provider UUID
+    client = Client()
+    client.force_login(owner)
+    client.post(
+        reverse("taletomo:project_autorun_settings", args=[project.id]),
+        {
+            "target_chapter": 5,
+            "quality_threshold": 8,
+            "max_revisions": 2,
+            "pause_every": 0,
+            "provider_planning": str(p2.id),
+            "provider_drafting": str(foreign.id),
+            "steering_note": "Keep crisp.",
+        },
+    )
+    project.refresh_from_db()
+    assert project.auto_run_role_providers == {"planning": str(p2.id)}
+    resolved = ProviderGateway.get_adapter_with_fallback(user=owner, project=project, task="planning")
+    assert isinstance(resolved, FallbackProviderAdapter)
+    assert resolved.adapters[0].config.id == p2.id
+
+
+@pytest.mark.django_db
+def test_arc_summary_locking_and_story_memory_view():
+    from taletomo.generation.studio_agents import ArchitectPlannerAgent, AutonomousNovelRunner
+    from taletomo.planning.models import ArcSummary, Chapter
+    from taletomo.providers.adapters import ProviderResponse
+
+    user = get_user_model().objects.create_user(username="mem_owner", password="pw")
+    other = get_user_model().objects.create_user(username="mem_other", password="pw")
+    project = PlanningService.create_project_with_scaffold(
+        owner=user, title="Memory Test", premise="Test", target_chapters=5
+    )
+    ch1 = Chapter.objects.get(project=project, chapter_number=1)
+    ch1.current_summary = "Protagonist enters the harbor."
+    ch1.save(update_fields=["current_summary"])
+
+    arc = ArcSummary.objects.create(
+        project=project,
+        start_chapter=1,
+        end_chapter=25,
+        summary="Author-pinned canonical summary.",
+        is_locked=True,
+    )
+
+    class _ArchivistAdapter:
+        def __init__(self):
+            self.config = type("Cfg", (), {"name": "A", "get_model_for_task": lambda *a: "m"})()
+            self.prompts = []
+
+        def generate_text(self, prompt="", **kwargs):
+            self.prompts.append(prompt)
+            return ProviderResponse(
+                content='{"title": "Harbor Mist", "objectives": ["o"], "required_beats": ["b"], "prohibited_outcomes": [], "scenes": [{"scene_order": 1, "objective": "o", "conflict": "c", "estimated_words": 400}]}',
+                model="m",
+            )
+
+    ad = _ArchivistAdapter()
+    # Locked summary must NOT be overwritten by auto-rollup
+    res = AutonomousNovelRunner.regenerate_arc_summary(project, 1, 25, adapter=ad, force=False)
+    assert res == "Author-pinned canonical summary."
+    assert len(ad.prompts) == 0
+
+    # Architect prompt receives pinned ArcSummary
+    ch2 = Chapter.objects.get(project=project, chapter_number=2)
+    ArchitectPlannerAgent.plan_chapter(ch2, adapter=ad)
+    assert "Author-pinned canonical summary." in ad.prompts[0]
+
+    # Story Memory UI CRUD & tenant isolation
+    c = Client()
+    c.force_login(user)
+    page = c.get(reverse("taletomo:project_memory", args=[project.id]))
+    assert page.status_code == 200
+    assert "Author-pinned canonical summary." in page.content.decode()
+
+    c.post(
+        reverse("taletomo:project_memory", args=[project.id]),
+        {
+            "action": "save_ledger",
+            "date": "Autumn Day 3",
+            "current_arc": "Harbor Inquiry",
+            "resources": "40 silver coins",
+            "stakes": "Curfew at midnight",
+            "position": "Apprentice clerk",
+            "holdings": "Brass key\nHarbor map",
+            "summary_note": "Low profile",
+        },
+    )
+    project.refresh_from_db()
+    assert project.story_ledger["date"] == "Autumn Day 3"
+    assert project.story_ledger["holdings"] == ["Brass key", "Harbor map"]
+
+    # Regenerating a pinned summary via UI is blocked
+    c.post(
+        reverse("taletomo:project_memory", args=[project.id]),
+        {"action": "regenerate_summary", "summary_id": str(arc.id)},
+    )
+    arc.refresh_from_db()
+    assert arc.summary == "Author-pinned canonical summary."
+
+    # Another user gets 404
+    c_other = Client()
+    c_other.force_login(other)
+    assert c_other.get(reverse("taletomo:project_memory", args=[project.id])).status_code == 404
+
+
+@pytest.mark.django_db
+def test_agent_log_search_pagination_export_and_sse():
+    import json
+    from taletomo.planning.models import AgentLog
+
+    owner = get_user_model().objects.create_user(username="log_owner", password="pw")
+    other = get_user_model().objects.create_user(username="log_other", password="pw")
+    project = PlanningService.create_project_with_scaffold(
+        owner=owner, title="Log Archive Test", premise="Test", target_chapters=5
+    )
+
+    from datetime import timedelta
+    from django.utils import timezone
+    base_time = timezone.now()
+    for i in range(1, 7):
+        entry = AgentLog.objects.create(
+            project=project,
+            chapter_number=1 if i <= 3 else 2,
+            role="writer" if i % 2 else "editor",
+            message=f"Entry {i} {'beacon-word' if i in (2, 5) else 'normal'}",
+            detail=f"Detail {i}",
+        )
+        AgentLog.objects.filter(id=entry.id).update(created_at=base_time + timedelta(seconds=i))
+
+    c = Client()
+    c.force_login(owner)
+
+    # Pagination
+    r1 = c.get(reverse("taletomo:project_autorun_status", args=[project.id]), {"limit": 2, "offset": 0})
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["total_matching"] == 6
+    assert d1["has_more"] is True
+    assert d1["next_offset"] == 2
+    assert len(d1["log"]) == 2
+    assert "Entry 6" in d1["log"][-1]["message"]
+
+    r2 = c.get(reverse("taletomo:project_autorun_status", args=[project.id]), {"limit": 4, "offset": 2})
+    d2 = r2.json()
+    assert d2["has_more"] is False
+    assert len(d2["log"]) == 4
+
+    # Keyword search
+    rq = c.get(reverse("taletomo:project_autorun_status", args=[project.id]), {"q": "beacon-word"})
+    dq = rq.json()
+    assert dq["total_matching"] == 2
+    assert all("beacon-word" in e["message"] for e in dq["log"])
+
+    # Export Markdown & JSON
+    rmd = c.get(reverse("taletomo:project_autorun_logs_export", args=[project.id]), {"format": "md", "q": "beacon-word"})
+    assert rmd.status_code == 200
+    assert "attachment;" in rmd["Content-Disposition"]
+    assert "beacon-word" in rmd.content.decode()
+    assert "Entry 1" not in rmd.content.decode()
+
+    rjs = c.get(reverse("taletomo:project_autorun_logs_export", args=[project.id]), {"format": "json"})
+    assert rjs.status_code == 200
+    jdata = json.loads(rjs.content.decode())
+    assert jdata["count"] == 6
+
+    # Bounded SSE stream emits update event immediately when not running
+    rsse = c.get(reverse("taletomo:project_autorun_stream", args=[project.id]), {"q": "beacon-word"})
+    assert rsse.status_code == 200
+    assert rsse["Content-Type"].startswith("text/event-stream")
+    body = b"".join(rsse.streaming_content).decode()
+    assert "event: update" in body
+    assert "beacon-word" in body
+
+    # Cross-tenant isolation
+    c_other = Client()
+    c_other.force_login(other)
+    assert c_other.get(reverse("taletomo:project_autorun_logs_export", args=[project.id])).status_code == 404
+    assert c_other.get(reverse("taletomo:project_autorun_stream", args=[project.id])).status_code == 404
+
+
+@pytest.mark.django_db
+def test_revision_ripple_scan_and_draft_rollback():
+    from taletomo.canon.models import Character, CharacterRole
+    from taletomo.generation.models import DraftArtifact, DraftStatus
+    from taletomo.generation.studio_agents import AutonomousNovelRunner
+    from taletomo.planning.models import AgentLog, Chapter
+
+    owner = get_user_model().objects.create_user(username="rip_owner", password="pw")
+    other = get_user_model().objects.create_user(username="rip_other", password="pw")
+    project = PlanningService.create_project_with_scaffold(
+        owner=owner, title="Ripple Test", premise="Test", target_chapters=4
+    )
+    Character.objects.create(project=project, name="Captain Vane", role=CharacterRole.ALLY)
+    Character.objects.create(project=project, name="Scholar Mira", role=CharacterRole.NEUTRAL)
+
+    ch1 = Chapter.objects.get(project=project, chapter_number=1)
+    ch2 = Chapter.objects.get(project=project, chapter_number=2)
+    ch3 = Chapter.objects.get(project=project, chapter_number=3)
+
+    d1_v1 = DraftArtifact.objects.create(
+        chapter=ch1, version_number=1, prose_content="Captain Vane spoke with Scholar Mira.", word_count=6, status=DraftStatus.ACCEPTED
+    )
+    d1_v2 = DraftArtifact.objects.create(
+        chapter=ch1, version_number=2, prose_content="Scholar Mira waited alone in the rain.", word_count=7, status=DraftStatus.UNDER_REVIEW
+    )
+    ch1.active_draft_id = d1_v2.id
+    ch1.current_word_count = d1_v2.word_count
+    ch1.save(update_fields=["active_draft_id", "current_word_count"])
+
+    d2 = DraftArtifact.objects.create(
+        chapter=ch2, version_number=1, prose_content="Later, Captain Vane returned to the docks.", word_count=7, status=DraftStatus.ACCEPTED
+    )
+    ch2.active_draft_id = d2.id
+    ch2.save(update_fields=["active_draft_id"])
+
+    d3 = DraftArtifact.objects.create(
+        chapter=ch3, version_number=1, prose_content="Scholar Mira read a quiet letter.", word_count=6, status=DraftStatus.ACCEPTED
+    )
+    ch3.active_draft_id = d3.id
+    ch3.save(update_fields=["active_draft_id"])
+
+    # Only Captain Vane changed mention count (1 -> 0); Scholar Mira stayed 1 -> 1
+    ripple = AutonomousNovelRunner.scan_revision_ripple(
+        project, 1, old_prose=d1_v1.prose_content, new_prose=d1_v2.prose_content
+    )
+    assert len(ripple) == 1
+    assert ripple[0]["chapter_number"] == 2
+    assert "Captain Vane" in ripple[0]["matched_entities"]
+
+    # Studio page exposes recent_versioned_chapters with Diff & Rollback
+    c = Client()
+    c.force_login(owner)
+    studio_page = c.get(reverse("taletomo:project_studio", args=[project.id]))
+    assert studio_page.status_code == 200
+    html = studio_page.content.decode()
+    assert "Recent Versioned Chapters" in html
+    assert str(d1_v1.id) in html
+
+    # Roll back ch1 to v1 non-destructively
+    resp = c.post(
+        reverse("taletomo:project_autorun_restore_draft", args=[project.id]),
+        {"chapter_number": 1, "draft_id": str(d1_v1.id)},
+    )
+    assert resp.status_code == 302
+    ch1.refresh_from_db()
+    assert ch1.active_draft_id == d1_v1.id
+    assert DraftArtifact.objects.filter(chapter=ch1).count() == 2
+    assert AgentLog.objects.filter(project=project, role="author", message__icontains="Rolled back Chapter 1 to v1").exists()
+
+    # Cross-tenant rollback blocked
+    c_other = Client()
+    c_other.force_login(other)
+    assert c_other.post(
+        reverse("taletomo:project_autorun_restore_draft", args=[project.id]),
+        {"chapter_number": 1, "draft_id": str(d1_v2.id)},
+    ).status_code == 404
+
+
+@pytest.mark.django_db
+def test_quality_rubric_injected_into_reader_and_manager_qa():
+    from taletomo.generation.studio_agents import ManagerAgent, ReaderCriticAgent
+    from taletomo.planning.models import Chapter
+    from taletomo.providers.adapters import ProviderResponse
+
+    user = get_user_model().objects.create_user(username="rubric_u", password="pw")
+    project = PlanningService.create_project_with_scaffold(
+        owner=user, title="Rubric Test", premise="Test", target_chapters=2
+    )
+    ch1 = Chapter.objects.get(project=project, chapter_number=1)
+
+    c = Client()
+    c.force_login(user)
+    c.post(
+        reverse("taletomo:project_autorun_settings", args=[project.id]),
+        {
+            "target_chapter": 5,
+            "quality_threshold": 8,
+            "max_revisions": 2,
+            "pause_every": 0,
+            "steering_note": "Keep tension high.",
+            "rubric_hook": 40,
+            "rubric_pacing": 30,
+            "rubric_payoff": 20,
+            "rubric_voice": 10,
+            "rubric_golden_excerpt": "Rain hammered the slate while the ledger stayed shut.",
+            "rubric_avoid_note": "Penalize exposition dumps.",
+        },
+    )
+    project.refresh_from_db()
+    assert project.quality_rubric["weights"]["hook"] == 40
+
+    seen = []
+
+    class _CapAdapter:
+        def __init__(self):
+            self.config = type("Cfg", (), {"name": "C", "get_model_for_task": lambda *a: "m"})()
+
+        def generate_text(self, prompt="", **kwargs):
+            seen.append(prompt)
+            if "MANAGER_FINAL_QA" in prompt:
+                return ProviderResponse(content='{"approve": true, "target_score": 8, "rationale": "Sharp.", "upgrade_directive": ""}', model="m")
+            return ProviderResponse(content='{"score": 8, "hook_strength": 8, "pacing": 8, "emotional_payoff": 8, "strengths": [], "weaknesses": [], "revision_instructions": "", "next_chapter_note": ""}', model="m")
+
+    ad = _CapAdapter()
+    crit = ReaderCriticAgent.review(ch1, "Prose.", adapter=ad)
+    ManagerAgent.final_qa(project, ch1, "Prose.", crit, threshold=8, blockers_count=0, warnings_count=0, adapter=ad)
+    assert len(seen) == 2
+    for p in seen:
+        assert "hook=40%" in p
+        assert "Rain hammered the slate" in p
+        assert "Penalize exposition dumps." in p
+
+
+@pytest.mark.django_db
+def test_celery_autorun_dispatch_and_task_guard(monkeypatch):
+    from taletomo.generation import tasks as gen_tasks
+    from taletomo.generation.studio_agents import AutonomousNovelRunner
+    from taletomo.planning.models import Project
+
+    user = get_user_model().objects.create_user(username="cel_u", password="pw")
+    project = PlanningService.create_project_with_scaffold(
+        owner=user, title="Celery Dispatch Test", premise="Test", target_chapters=2
+    )
+    queued = []
+    monkeypatch.setattr(gen_tasks.run_autorun_batch_task, "delay", lambda pid, uid: queued.append((pid, uid)))
+
+    started, mode = AutonomousNovelRunner.dispatch_autorun(project, user, prefer_celery=True)
+    assert started is True
+    assert mode == "celery"
+    assert queued == [(str(project.id), user.pk)]
+    project.refresh_from_db()
+    assert project.auto_run_status == Project.AutoRunStatus.RUNNING
+
+    # Task skips execution if project is paused/stopped
+    ran = []
+    monkeypatch.setattr(AutonomousNovelRunner, "run_batch", classmethod(lambda cls, project_id, user_id: ran.append(project_id)))
+    project.auto_run_status = Project.AutoRunStatus.PAUSED
+    project.save(update_fields=["auto_run_status"])
+    gen_tasks.run_autorun_batch_task.run(str(project.id), user.pk)
+    assert ran == []
+
+    # Task invokes run_batch when RUNNING
+    project.auto_run_status = Project.AutoRunStatus.RUNNING
+    project.auto_run_stop_requested = False
+    project.save(update_fields=["auto_run_status", "auto_run_stop_requested"])
+    gen_tasks.run_autorun_batch_task.run(str(project.id), user.pk)
+    assert ran == [str(project.id)]
+
+
+@pytest.mark.django_db
+def test_health_dashboard_and_export_presets():
+    from taletomo.exporting.services import ExportService
+    from taletomo.generation.models import DraftArtifact, DraftStatus
+    from taletomo.planning.models import AgentLog, Chapter
+
+    owner = get_user_model().objects.create_user(username="hlth_owner", password="pw")
+    other = get_user_model().objects.create_user(username="hlth_other", password="pw")
+    project = PlanningService.create_project_with_scaffold(
+        owner=owner, title="Health & Export Test", premise="Test", target_chapters=3
+    )
+    project.auto_run_quality_threshold = 8
+    project.target_words_per_chapter = 100
+    project.save(update_fields=["auto_run_quality_threshold", "target_words_per_chapter"])
+
+    ch1 = Chapter.objects.get(project=project, chapter_number=1)
+    ch1.title = "Chapter 1"  # generic title flag
+    ch1.status = Chapter.Status.APPROVED
+    d1 = DraftArtifact.objects.create(
+        chapter=ch1,
+        version_number=1,
+        prose_content="Clean opening scene.\n\n[Author Note: thanks for reading]\n\nAuthor's Note: Follow next week!",
+        word_count=15,  # outlier vs 100
+        status=DraftStatus.ACCEPTED,
+    )
+    ch1.active_draft_id = d1.id
+    ch1.current_word_count = 15
+    ch1.save()
+
+    ch2 = Chapter.objects.get(project=project, chapter_number=2)
+    ch2.title = "The Broken Pier"
+    ch2.status = Chapter.Status.REVIEW  # not approved
+    d2 = DraftArtifact.objects.create(
+        chapter=ch2, version_number=1, prose_content="Unapproved draft content.", word_count=100, status=DraftStatus.UNDER_REVIEW
+    )
+    ch2.active_draft_id = d2.id
+    ch2.current_word_count = 100
+    ch2.save()
+
+    AgentLog.objects.create(project=project, role="reader", chapter_number=1, message="Score 6/10 (pacing 6).")
+
+    # Health dashboard flags ch1 (generic title, outlier, low score)
+    c = Client()
+    c.force_login(owner)
+    hr = c.get(reverse("taletomo:project_health", args=[project.id]), {"filter": "issues"})
+    assert hr.status_code == 200
+    html = hr.content.decode()
+    assert "Generic title" in html
+    assert "Score 6/10" in html
+
+    # Export range + approved-only + strip_notes
+    md = ExportService.export_markdown(project, chapter_from=1, chapter_to=2, only_approved=True, strip_notes=True)
+    assert "Clean opening scene." in md
+    assert "Author Note" not in md
+    assert "Follow next week!" not in md
+    assert "Unapproved draft content." not in md
+
+    # Save & delete preset via UI
+    c.post(
+        reverse("taletomo:project_export_presets", args=[project.id]),
+        {
+            "action": "save",
+            "name": "Arc 1 Clean EPUB",
+            "format": "epub",
+            "chapter_from": 1,
+            "chapter_to": 1,
+            "only_approved": "1",
+            "strip_notes": "1",
+        },
+    )
+    project.refresh_from_db()
+    assert len(project.export_presets) == 1
+    assert project.export_presets[0]["name"] == "Arc 1 Clean EPUB"
+    exp_page = c.get(reverse("taletomo:project_export", args=[project.id]))
+    assert exp_page.status_code == 200
+    assert "Arc 1 Clean EPUB" in exp_page.content.decode()
+
+    preset_id = project.export_presets[0]["id"]
+    c.post(
+        reverse("taletomo:project_export_presets", args=[project.id]),
+        {"action": "delete", "preset_id": preset_id},
+    )
+    project.refresh_from_db()
+    assert project.export_presets == []
+
+    # Cross-tenant isolation
+    c_other = Client()
+    c_other.force_login(other)
+    assert c_other.get(reverse("taletomo:project_health", args=[project.id])).status_code == 404
+    assert c_other.post(reverse("taletomo:project_export_presets", args=[project.id]), {"action": "save", "name": "x"}).status_code == 404

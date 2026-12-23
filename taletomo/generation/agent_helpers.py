@@ -2,12 +2,16 @@
 
 import difflib
 import json
+import logging
 import re
+from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field, ValidationError
 
 from taletomo.providers.adapters import BaseProviderAdapter
+
+logger = logging.getLogger(__name__)
 
 
 _COMMON_ENTITY_SUFFIXES = re.compile(
@@ -223,6 +227,68 @@ class _ManagerQASchema(BaseModel):
     upgrade_directive: str = ""
 
 
+def format_quality_rubric_block(project) -> str:
+    """Formats optional author-calibrated quality rubric weights & golden excerpt for Reader/QA."""
+    rubric = getattr(project, "quality_rubric", None) or {}
+    if not isinstance(rubric, dict) or not rubric:
+        return ""
+    lines: List[str] = []
+    weights = rubric.get("weights")
+    if isinstance(weights, dict) and weights:
+        w_parts = []
+        for k in ("hook", "pacing", "payoff", "voice"):
+            val = weights.get(k)
+            if val not in (None, ""):
+                w_parts.append(f"{k}={val}%")
+        if w_parts:
+            lines.append("Rubric Weights: " + ", ".join(w_parts))
+    golden = str(rubric.get("golden_excerpt") or "").strip()
+    if golden:
+        lines.append(f"Author-Pinned 9/10 Voice Reference Excerpt:\n\"{golden[:900]}\"")
+    avoid = str(rubric.get("avoid_note") or "").strip()
+    if avoid:
+        lines.append(f"Strict Penalty Focus: {avoid[:300]}")
+    if not lines:
+        return ""
+    return "\nQuality Calibration Rubric:\n" + "\n".join(lines) + "\n"
+
+
+def record_agent_usage(
+    project,
+    role: str,
+    resp,
+    chapter_number: Optional[int] = None,
+    adapter: Optional[BaseProviderAdapter] = None,
+) -> None:
+    """Persists token and cost telemetry for any direct agent LLM call without raising."""
+    if project is None or not getattr(project, "id", None) or resp is None:
+        return
+    try:
+        from taletomo.planning.models import AgentUsage
+
+        cfg = getattr(adapter, "last_used_config", None) or getattr(adapter, "config", None)
+        provider_name = str(getattr(cfg, "name", "") or "")[:100]
+        model_name = str(getattr(resp, "model", "") or "")[:120]
+        p_tok = max(0, int(getattr(resp, "prompt_tokens", 0) or 0))
+        c_tok = max(0, int(getattr(resp, "completion_tokens", 0) or 0))
+        t_tok = max(0, int(getattr(resp, "total_tokens", 0) or (p_tok + c_tok)))
+        raw_cost = getattr(resp, "cost_usd", None)
+        cost = raw_cost if isinstance(raw_cost, Decimal) else Decimal(str(raw_cost or "0"))
+        AgentUsage.objects.create(
+            project=project,
+            chapter_number=chapter_number,
+            role=(role or "system")[:24],
+            provider_name=provider_name,
+            model_name=model_name,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            total_tokens=t_tok,
+            cost_usd=cost.quantize(Decimal("0.000001")),
+        )
+    except Exception as exc:
+        logger.warning("Failed to record AgentUsage for role=%s: %s", role, exc)
+
+
 def _generate_validated_json(
     adapter: BaseProviderAdapter,
     prompt: str,
@@ -232,6 +298,7 @@ def _generate_validated_json(
     max_tokens: int = 1600,
     temperature: float = 0.2,
     retries: int = 1,
+    usage_ctx: Optional[Dict[str, Any]] = None,
 ):
     """Calls provider expecting JSON matching schema_cls; retries once with error feedback if invalid."""
     last_err = ""
@@ -249,6 +316,14 @@ def _generate_validated_json(
             temperature=temperature,
             response_format={"type": "json_object"},
         )
+        if usage_ctx:
+            record_agent_usage(
+                project=usage_ctx.get("project"),
+                role=usage_ctx.get("role", "system"),
+                resp=resp,
+                chapter_number=usage_ctx.get("chapter_number"),
+                adapter=adapter,
+            )
         raw = _extract_json_object(resp.content)
         if not raw:
             last_err = "empty or unparseable JSON object"

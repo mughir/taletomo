@@ -1782,16 +1782,96 @@ def compare_drafts(request, project_id, left_id, right_id):
     )
 
 
+def _parse_export_opts(request):
+    ch_from = None
+    ch_to = None
+    raw_from = (request.GET.get("from") or "").strip()
+    raw_to = (request.GET.get("to") or "").strip()
+    if raw_from:
+        try:
+            ch_from = max(1, int(raw_from))
+        except ValueError:
+            pass
+    if raw_to:
+        try:
+            ch_to = max(1, int(raw_to))
+        except ValueError:
+            pass
+    only_approved = request.GET.get("approved") in ("1", "true", "on")
+    strip_notes = request.GET.get("strip_notes") in ("1", "true", "on")
+    return {
+        "chapter_from": ch_from,
+        "chapter_to": ch_to,
+        "only_approved": only_approved,
+        "strip_notes": strip_notes,
+    }
+
+
 @login_required
 def project_export(request, project_id):
     project = get_object_or_404(Project, id=project_id, owner=request.user)
-    return render(request, "taletomo/project_export.html", {"project": project})
+    presets = list(project.export_presets or [])
+    return render(
+        request,
+        "taletomo/project_export.html",
+        {"project": project, "presets": presets},
+    )
+
+
+@login_required
+@require_POST
+def project_export_presets(request, project_id):
+    project = get_object_or_404(Project, id=project_id, owner=request.user)
+    action = (request.POST.get("action") or "save").strip()
+    presets = list(project.export_presets or [])
+
+    if action == "delete":
+        preset_id = (request.POST.get("preset_id") or "").strip()
+        presets = [p for p in presets if p.get("id") != preset_id]
+        project.export_presets = presets
+        project.save(update_fields=["export_presets", "updated_at"])
+        messages.info(request, "Export preset removed.")
+        return redirect("taletomo:project_export", project_id=project.id)
+
+    name = (request.POST.get("name") or "").strip()[:60]
+    fmt = (request.POST.get("format") or "epub").strip().lower()
+    if fmt not in ("epub", "docx", "webnovel", "markdown"):
+        fmt = "epub"
+    if not name:
+        messages.error(request, "Preset name is required.")
+        return redirect("taletomo:project_export", project_id=project.id)
+
+    def _opt_int(field):
+        v = (request.POST.get(field) or "").strip()
+        if not v:
+            return None
+        try:
+            return max(1, min(4000, int(v)))
+        except ValueError:
+            return None
+
+    import uuid as _uuid
+    presets.append(
+        {
+            "id": _uuid.uuid4().hex[:10],
+            "name": name,
+            "format": fmt,
+            "from": _opt_int("chapter_from"),
+            "to": _opt_int("chapter_to"),
+            "approved": request.POST.get("only_approved") == "1",
+            "strip_notes": request.POST.get("strip_notes") == "1",
+        }
+    )
+    project.export_presets = presets[-12:]
+    project.save(update_fields=["export_presets", "updated_at"])
+    messages.success(request, f"Saved export preset “{name}”.")
+    return redirect("taletomo:project_export", project_id=project.id)
 
 
 @login_required
 def project_export_markdown(request, project_id):
     project = get_object_or_404(Project, id=project_id, owner=request.user)
-    md_content = ExportService.export_markdown(project)
+    md_content = ExportService.export_markdown(project, **_parse_export_opts(request))
     response = HttpResponse(md_content, content_type="text/markdown; charset=utf-8")
     response["Content-Disposition"] = f'attachment; filename="{project.slug or "novel"}.md"'
     return response
@@ -1800,7 +1880,7 @@ def project_export_markdown(request, project_id):
 @login_required
 def project_export_epub(request, project_id):
     project = get_object_or_404(Project, id=project_id, owner=request.user)
-    epub_bytes = ExportService.export_epub(project)
+    epub_bytes = ExportService.export_epub(project, **_parse_export_opts(request))
     response = HttpResponse(epub_bytes, content_type="application/epub+zip")
     response["Content-Disposition"] = f'attachment; filename="{project.slug or "novel"}.epub"'
     return response
@@ -1809,7 +1889,7 @@ def project_export_epub(request, project_id):
 @login_required
 def project_export_docx(request, project_id):
     project = get_object_or_404(Project, id=project_id, owner=request.user)
-    docx_bytes = ExportService.export_docx(project)
+    docx_bytes = ExportService.export_docx(project, **_parse_export_opts(request))
     response = HttpResponse(
         docx_bytes,
         content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -1821,7 +1901,7 @@ def project_export_docx(request, project_id):
 @login_required
 def project_export_webnovel(request, project_id):
     project = get_object_or_404(Project, id=project_id, owner=request.user)
-    html_content = ExportService.export_webnovel_html(project)
+    html_content = ExportService.export_webnovel_html(project, **_parse_export_opts(request))
     response = HttpResponse(html_content, content_type="text/html; charset=utf-8")
     response["Content-Disposition"] = f'attachment; filename="{project.slug or "novel"}_webnovel.html"'
     return response
@@ -2095,11 +2175,16 @@ def test_provider(request):
 from taletomo.web.studio_views import (  # noqa: E402,F401
     _studio_telemetry,
     project_autorun_pause,
+    project_autorun_restore_draft,
     project_autorun_revise_chapter,
     project_autorun_settings,
     project_autorun_start,
     project_autorun_status,
     project_autorun_steer,
     project_autorun_stop,
+    project_autorun_stream,
+    project_autorun_logs_export,
+    project_health,
+    project_memory,
     project_studio,
 )

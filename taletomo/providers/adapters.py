@@ -1,5 +1,6 @@
 import json
 import logging
+import random
 import re
 import time
 from decimal import Decimal, ROUND_HALF_UP
@@ -445,19 +446,36 @@ class FakeProviderAdapter(BaseProviderAdapter):
 class OpenAICompatibleAdapter(BaseProviderAdapter):
     """Production adapter for OpenAI or any compatible endpoint (vLLM, Ollama, DeepSeek, OpenRouter, etc.)."""
 
+    RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
+
     def __init__(
         self,
         config: ProviderConfig,
         allowlist: Optional[List[str]] = None,
         transport: Optional[httpx.BaseTransport] = None,
         retry_backoff_seconds: float = 1.5,
+        max_retries: int = 3,
     ):
         super().__init__(config)
         self.allowlist = allowlist or []
         self._transport = transport
         self.retry_backoff_seconds = retry_backoff_seconds
+        self.max_retries = max(0, int(max_retries))
         # Validate endpoint safety before making any calls
         validate_provider_endpoint(self.config.endpoint_url, self.allowlist)
+
+    def _compute_retry_delay(self, attempt_index: int, response: Optional[httpx.Response] = None) -> float:
+        """Honors numeric Retry-After when present; otherwise uses jittered exponential backoff."""
+        if response is not None:
+            ra = (response.headers.get("Retry-After") or "").strip()
+            if ra:
+                try:
+                    return max(0.0, min(60.0, float(ra)))
+                except ValueError:
+                    pass
+        base = max(0.0, float(self.retry_backoff_seconds)) * (2 ** attempt_index)
+        jitter = random.uniform(0.0, base * 0.25) if base > 0 else 0.0
+        return min(30.0, base + jitter)
 
     def _get_headers(self) -> Dict[str, str]:
         key = self.config.get_api_key()
@@ -532,31 +550,47 @@ class OpenAICompatibleAdapter(BaseProviderAdapter):
 
         try:
             response = None
-            # One retry for pre-submission failures only (connection refused,
-            # connect timeout, 429). These never reached the provider, so a
-            # retry cannot double-bill; timeouts after submission raise
-            # TimeoutError and stay billing-unknown.
-            for attempt_index in range(2):
+            # Retry pre-submission failures (connection errors, 429) and transient gateway
+            # errors (502/503/504) with Retry-After + jittered exponential backoff.
+            # Read/write timeouts after submission still raise TimeoutError (billing-unknown).
+            total_attempts = 1 + self.max_retries
+            for attempt_index in range(total_attempts):
                 try:
                     with httpx.Client(timeout=120.0, transport=self._transport, follow_redirects=False) as client:
                         response = client.post(url, headers=self._get_headers(), json=payload)
                 except (httpx.ConnectError, httpx.ConnectTimeout) as e:
-                    if attempt_index == 0:
-                        logger.warning("Provider endpoint unreachable, retrying once: %s", redact_secrets(str(e)))
-                        time.sleep(self.retry_backoff_seconds)
+                    if attempt_index < self.max_retries:
+                        delay = self._compute_retry_delay(attempt_index)
+                        logger.warning(
+                            "Provider endpoint unreachable (attempt %d/%d), retrying in %.2fs: %s",
+                            attempt_index + 1,
+                            total_attempts,
+                            delay,
+                            redact_secrets(str(e)),
+                        )
+                        if delay > 0:
+                            time.sleep(delay)
                         continue
                     raise RuntimeError(
-                        "Provider endpoint could not be reached (connection failed after one retry)."
+                        f"Provider endpoint could not be reached (connection failed after {total_attempts} attempt(s))."
                     ) from e
-                if response.status_code == 429 and attempt_index == 0:
-                    logger.warning("Provider rate limited the request; retrying once after backoff")
-                    time.sleep(self.retry_backoff_seconds)
+                if response.status_code in self.RETRYABLE_STATUS_CODES and attempt_index < self.max_retries:
+                    delay = self._compute_retry_delay(attempt_index, response)
+                    logger.warning(
+                        "Provider returned HTTP %d (attempt %d/%d); retrying in %.2fs",
+                        response.status_code,
+                        attempt_index + 1,
+                        total_attempts,
+                        delay,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
                     continue
                 break
 
             if response.status_code == 429:
                 raise RuntimeError(
-                    f"Provider rate limited (429) after one retry: {redact_secrets(response.text)}"
+                    f"Provider rate limited (429) after {total_attempts} attempt(s): {redact_secrets(response.text)}"
                 )
             if response.status_code != 200:
                 safe_err = redact_secrets(response.text)
@@ -607,6 +641,77 @@ class OpenAICompatibleAdapter(BaseProviderAdapter):
             raise
 
 
+class FallbackProviderAdapter(BaseProviderAdapter):
+    """Wraps an ordered chain of adapters and transparently fails over on errors."""
+
+    def __init__(self, adapters: List[BaseProviderAdapter], task: Optional[str] = None):
+        if not adapters:
+            raise ValueError("FallbackProviderAdapter requires at least one adapter.")
+        super().__init__(adapters[0].config)
+        self.adapters = list(adapters)
+        self.task = task
+        self.last_used_config: ProviderConfig = adapters[0].config
+
+    def validate_credentials(self) -> Dict[str, Any]:
+        return self.adapters[0].validate_credentials()
+
+    def get_embedding(self, text: str, model: Optional[str] = None) -> List[float]:
+        for idx, adapter in enumerate(self.adapters):
+            try:
+                use_model = model if idx == 0 else None
+                if use_model is None and hasattr(adapter.config, "get_model_for_task"):
+                    use_model = adapter.config.get_model_for_task("embedding")
+                vec = adapter.get_embedding(text, model=use_model)
+                if vec:
+                    self.last_used_config = adapter.config
+                    return vec
+            except Exception as exc:
+                logger.warning("Embedding failover from %s: %s", adapter.config.name, redact_secrets(str(exc)))
+        return []
+
+    def generate_text(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        model: Optional[str] = None,
+        max_tokens: int = 4000,
+        temperature: float = 0.7,
+        response_format: Optional[Dict[str, Any]] = None,
+    ) -> ProviderResponse:
+        last_exc: Optional[Exception] = None
+        for idx, adapter in enumerate(self.adapters):
+            use_model = model if idx == 0 else (
+                adapter.config.get_model_for_task(self.task)
+                if self.task and hasattr(adapter.config, "get_model_for_task")
+                else None
+            )
+            try:
+                resp = adapter.generate_text(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    model=use_model,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    response_format=response_format,
+                )
+                self.last_used_config = adapter.config
+                return resp
+            except PermissionError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if idx + 1 < len(self.adapters):
+                    logger.warning(
+                        "Provider '%s' failed (%s); failing over to '%s'",
+                        adapter.config.name,
+                        redact_secrets(str(exc))[:180],
+                        self.adapters[idx + 1].config.name,
+                    )
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("All configured providers failed.")
+
+
 class ProviderGateway:
     @staticmethod
     def get_adapter(
@@ -640,3 +745,53 @@ class ProviderGateway:
         elif config.provider_type in (ProviderType.OPENAI_COMPATIBLE, ProviderType.NATIVE):
             return OpenAICompatibleAdapter(config)
         raise ValueError(f"Unsupported provider type: {config.provider_type}")
+
+    @staticmethod
+    def get_adapter_with_fallback(
+        user=None,
+        project=None,
+        task: Optional[str] = None,
+        primary_config: Optional[ProviderConfig] = None,
+    ) -> BaseProviderAdapter:
+        """Builds an adapter using per-task role override + ordered fallback chain of active user providers."""
+        target_user = user or (project.owner if project else None)
+        if not target_user:
+            return ProviderGateway.get_adapter(config=primary_config, user=None, project=project)
+
+        active_configs = list(
+            ProviderConfig.objects.filter(user=target_user, is_active=True).order_by("-is_default", "name")
+        )
+        if not active_configs:
+            return ProviderGateway.get_adapter(config=primary_config, user=target_user, project=project)
+
+        ordered: List[ProviderConfig] = []
+        chosen_id = None
+        if primary_config is not None:
+            if primary_config.user_id != target_user.pk:
+                raise PermissionError("Provider configuration does not belong to the requesting user.")
+            ordered.append(primary_config)
+            chosen_id = str(primary_config.id)
+        elif project is not None and task:
+            overrides = getattr(project, "auto_run_role_providers", None) or {}
+            override_id = str(overrides.get(task) or "").strip()
+            if override_id:
+                match = next((c for c in active_configs if str(c.id) == override_id), None)
+                if match:
+                    ordered.append(match)
+                    chosen_id = override_id
+
+        for cfg in active_configs:
+            if str(cfg.id) != chosen_id:
+                ordered.append(cfg)
+
+        adapters: List[BaseProviderAdapter] = []
+        for cfg in ordered:
+            try:
+                adapters.append(ProviderGateway.get_adapter(cfg, user=target_user))
+            except Exception as exc:
+                logger.warning("Skipping unusable provider '%s': %s", cfg.name, redact_secrets(str(exc)))
+        if not adapters:
+            return ProviderGateway.get_adapter(user=target_user, project=project)
+        if len(adapters) == 1:
+            return adapters[0]
+        return FallbackProviderAdapter(adapters, task=task)

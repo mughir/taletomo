@@ -1,0 +1,173 @@
+{% extends "base.html" %}
+
+{% block title %}Story Memory &amp; Arc Summaries — {{ project.title }}{% endblock %}
+
+{% block content %}
+<header class="page-head" style="display:flex;justify-content:space-between;align-items:flex-end;gap:14px;flex-wrap:wrap;margin-bottom:14px;">
+  <div>
+    <p class="eyebrow-pill" style="margin-bottom:6px;">Long-horizon memory</p>
+    <h1 style="font-size:1.95rem;margin:0;">Story Memory &amp; Arc Summaries</h1>
+    <p style="margin:4px 0 0;color:var(--ink-soft);">Inspect, correct, or pin rolling summaries and the live Story Ledger so drift never compounds across long novels.</p>
+  </div>
+  <div style="display:flex;gap:8px;">
+    <a href="{% url 'taletomo:project_studio' project.id %}" class="btn btn-secondary btn-sm">← Agent Studio</a>
+    <a href="{% url 'taletomo:project_bible' project.id %}" class="btn btn-secondary btn-sm">Series Bible</a>
+  </div>
+</header>
+
+{% include "taletomo/_project_subnav.html" with active_tab="bible" %}
+
+<div class="studio-grid" style="align-items:start;">
+  <!-- Left: Editable, lockable Arc Summaries -->
+  <section class="card" style="padding:18px;">
+    <div class="section-heading" style="margin-bottom:12px;">
+      <div>
+        <p class="eyebrow">ROLLING ARCHIVE</p>
+        <h2 style="margin:2px 0 0;">Arc Summaries ({{ arc_summaries|length }})</h2>
+      </div>
+    </div>
+
+    {% if arc_summaries %}
+      <div style="display:flex;flex-direction:column;gap:14px;margin-bottom:18px;">
+        {% for arc in arc_summaries %}
+          <div style="border:1px solid var(--hairline);border-radius:12px;padding:14px;background:var(--paper-raised);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+              <div style="display:flex;align-items:center;gap:8px;">
+                <strong>{{ arc.range_label }}</strong>
+                {% if arc.is_locked %}
+                  <span class="badge badge-primary">Pinned</span>
+                {% else %}
+                  <span class="badge badge-subtle">Auto-updatable</span>
+                {% endif %}
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <form method="post" style="margin:0;">
+                  {% csrf_token %}
+                  <input type="hidden" name="action" value="toggle_lock">
+                  <input type="hidden" name="summary_id" value="{{ arc.id }}">
+                  <button type="submit" class="btn btn-secondary btn-sm">{% if arc.is_locked %}Unpin{% else %}Pin{% endif %}</button>
+                </form>
+                {% if not arc.is_locked %}
+                  <form method="post" style="margin:0;">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="regenerate_summary">
+                    <input type="hidden" name="summary_id" value="{{ arc.id }}">
+                    <button type="submit" class="btn btn-secondary btn-sm">Regenerate</button>
+                  </form>
+                {% endif %}
+                <form method="post" style="margin:0;" onsubmit="return confirm('Delete {{ arc.range_label }} summary?');">
+                  {% csrf_token %}
+                  <input type="hidden" name="action" value="delete_summary">
+                  <input type="hidden" name="summary_id" value="{{ arc.id }}">
+                  <button type="submit" class="btn btn-quiet btn-sm" style="color:var(--danger);">Delete</button>
+                </form>
+              </div>
+            </div>
+
+            <form method="post">
+              {% csrf_token %}
+              <input type="hidden" name="action" value="save_summary">
+              <input type="hidden" name="summary_id" value="{{ arc.id }}">
+              <div style="display:grid;grid-template-columns:1fr 1fr auto;gap:8px;margin-bottom:8px;align-items:end;">
+                <label class="autorun-field">Start Ch
+                  <input type="number" name="start_chapter" min="1" max="4000" value="{{ arc.start_chapter }}" class="form-control">
+                </label>
+                <label class="autorun-field">End Ch
+                  <input type="number" name="end_chapter" min="1" max="4000" value="{{ arc.end_chapter }}" class="form-control">
+                </label>
+                <label style="display:flex;align-items:center;gap:6px;font-size:0.78rem;padding-bottom:8px;cursor:pointer;">
+                  <input type="checkbox" name="is_locked" value="1" {% if arc.is_locked %}checked{% endif %}> Pin
+                </label>
+              </div>
+              <textarea name="summary" rows="4" class="form-control" style="margin-bottom:8px;">{{ arc.summary }}</textarea>
+              <button type="submit" class="btn btn-primary btn-sm">Save summary</button>
+            </form>
+          </div>
+        {% endfor %}
+      </div>
+    {% else %}
+      <div class="quiet-empty" style="margin-bottom:18px;">
+        <p>No Arc Summaries yet.</p>
+        <span>Auto-Run generates one every 25 chapters, or add a pinned summary manually below.</span>
+      </div>
+    {% endif %}
+
+    <div style="border-top:1px solid var(--hairline-soft);padding-top:14px;">
+      <h3 style="font-size:0.95rem;margin:0 0 8px;">Add Arc Summary</h3>
+      <form method="post">
+        {% csrf_token %}
+        <input type="hidden" name="action" value="save_summary">
+        <div style="display:grid;grid-template-columns:1fr 1fr auto;gap:8px;margin-bottom:8px;align-items:end;">
+          <label class="autorun-field">Start Ch
+            <input type="number" name="start_chapter" min="1" max="4000" value="1" class="form-control" required>
+          </label>
+          <label class="autorun-field">End Ch
+            <input type="number" name="end_chapter" min="1" max="4000" value="25" class="form-control" required>
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:0.78rem;padding-bottom:8px;cursor:pointer;">
+            <input type="checkbox" name="is_locked" value="1" checked> Pin
+          </label>
+        </div>
+        <textarea name="summary" rows="3" class="form-control" placeholder="Capture key turning points, losses, irreversible canon shifts, and active promises for this arc." required style="margin-bottom:8px;"></textarea>
+        <button type="submit" class="btn btn-secondary btn-sm">Add Arc Summary</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- Right: Editable Story Ledger + Usage Breakdown -->
+  <div style="display:flex;flex-direction:column;gap:16px;">
+    <section class="card" style="padding:18px;">
+      <p class="eyebrow">LIVE STATE</p>
+      <h2 style="margin:2px 0 12px;">Editable Story Ledger</h2>
+      <form method="post">
+        {% csrf_token %}
+        <input type="hidden" name="action" value="save_ledger">
+        <label class="autorun-field" style="margin-bottom:8px;">Story time / era
+          <input type="text" name="date" value="{{ story_ledger.date }}" class="form-control">
+        </label>
+        <label class="autorun-field" style="margin-bottom:8px;">Current arc
+          <input type="text" name="current_arc" value="{{ story_ledger.current_arc }}" class="form-control">
+        </label>
+        <label class="autorun-field" style="margin-bottom:8px;">Resources / standing
+          <textarea name="resources" rows="2" class="form-control">{{ story_ledger.resources }}</textarea>
+        </label>
+        <label class="autorun-field" style="margin-bottom:8px;">Active stakes / threats
+          <textarea name="stakes" rows="2" class="form-control">{{ story_ledger.stakes }}</textarea>
+        </label>
+        <label class="autorun-field" style="margin-bottom:8px;">Protagonist status / position
+          <input type="text" name="position" value="{{ story_ledger.position }}" class="form-control">
+        </label>
+        <label class="autorun-field" style="margin-bottom:8px;">Key holdings / items (one per line)
+          <textarea name="holdings" rows="3" class="form-control">{{ holdings_text }}</textarea>
+        </label>
+        <label class="autorun-field" style="margin-bottom:10px;">Summary note
+          <input type="text" name="summary_note" value="{{ story_ledger.summary_note }}" class="form-control">
+        </label>
+        <button type="submit" class="btn btn-primary btn-sm" style="width:100%;">Save Story Ledger</button>
+      </form>
+    </section>
+
+    <section class="card" style="padding:18px;">
+      <p class="eyebrow">TELEMETRY</p>
+      <h2 style="margin:2px 0 10px;">True Token &amp; Cost Breakdown</h2>
+      <div class="ledger-mini-row" style="margin-bottom:10px;">
+        <div class="ledger-mini-stat"><small>Total</small><strong>{{ usage.total_tokens }}</strong></div>
+        <div class="ledger-mini-stat"><small>Agents</small><strong>{{ usage.agent_tokens }}</strong></div>
+        <div class="ledger-mini-stat"><small>Cost</small><strong>${{ usage.total_cost_usd|floatformat:4 }}</strong></div>
+      </div>
+      {% if usage.by_role %}
+        <div style="display:flex;flex-direction:column;gap:5px;">
+          {% for r in usage.by_role %}
+            <div style="display:flex;justify-content:space-between;font-size:0.8rem;padding:5px 8px;border-radius:8px;background:var(--paper-deep);">
+              <span style="font-weight:600;text-transform:capitalize;">{{ r.role }} <small style="color:var(--ink-faint);font-weight:400;">({{ r.calls }} call{{ r.calls|pluralize }})</small></span>
+              <span>{{ r.tokens }} tok · ${{ r.cost_usd|floatformat:4 }}</span>
+            </div>
+          {% endfor %}
+        </div>
+      {% else %}
+        <p style="font-size:0.82rem;color:var(--ink-soft);margin:0;">No LLM usage recorded yet.</p>
+      {% endif %}
+    </section>
+  </div>
+</div>
+{% endblock %}

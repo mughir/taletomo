@@ -1,6 +1,7 @@
 import hashlib
 import json
-from typing import Any, Dict
+import re
+from typing import Any, Dict, Optional
 from django.db import transaction
 from django.utils import timezone
 from django.utils.text import slugify
@@ -35,7 +36,39 @@ from taletomo.planning.models import (
 
 class ExportService:
     @staticmethod
-    def export_markdown(project: Project) -> str:
+    def _filter_chapters(
+        project: Project,
+        chapter_from: Optional[int] = None,
+        chapter_to: Optional[int] = None,
+        only_approved: bool = False,
+    ):
+        qs = project.chapters.prefetch_related("drafts").order_by("chapter_number")
+        if chapter_from is not None:
+            qs = qs.filter(chapter_number__gte=max(1, int(chapter_from)))
+        if chapter_to is not None:
+            qs = qs.filter(chapter_number__lte=max(1, int(chapter_to)))
+        if only_approved:
+            qs = qs.filter(status__in=[Chapter.Status.APPROVED, Chapter.Status.LOCKED])
+        return list(qs)
+
+    @staticmethod
+    def _clean_prose(prose: str, strip_notes: bool = False) -> str:
+        text = prose or ""
+        if not strip_notes:
+            return text
+        text = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
+        text = re.sub(r"(?im)^\s*\[(?:author'?s?\s*note|a/n|note)\s*:[^\]]*\]\s*$", "", text)
+        text = re.sub(r"(?ims)\n*(?:author'?s?\s*note|a/n)\s*:.*$", "", text)
+        return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+    @staticmethod
+    def export_markdown(
+        project: Project,
+        chapter_from: Optional[int] = None,
+        chapter_to: Optional[int] = None,
+        only_approved: bool = False,
+        strip_notes: bool = False,
+    ) -> str:
         """Exports approved or drafted chapters formatted as clean, publish-ready Markdown."""
         lines = [
             f"# {project.title}\n",
@@ -44,7 +77,7 @@ class ExportService:
             "---\n",
         ]
 
-        chapters = list(project.chapters.prefetch_related("drafts").order_by("chapter_number"))
+        chapters = ExportService._filter_chapters(project, chapter_from, chapter_to, only_approved)
         active_ids = {ch.active_draft_id for ch in chapters if ch.active_draft_id}
         active_drafts = (
             {d.id: d for d in DraftArtifact.objects.filter(id__in=active_ids)}
@@ -61,7 +94,7 @@ class ExportService:
 
             lines.append(f"## Chapter {ch.chapter_number}: {ch.title or 'Untitled'}\n")
             if draft:
-                lines.append(draft.prose_content)
+                lines.append(ExportService._clean_prose(draft.prose_content, strip_notes=strip_notes))
             else:
                 lines.append("*(No draft written yet)*")
             lines.append("\n---\n")
@@ -69,7 +102,13 @@ class ExportService:
         return "\n".join(lines)
 
     @staticmethod
-    def export_epub(project: Project) -> bytes:
+    def export_epub(
+        project: Project,
+        chapter_from: Optional[int] = None,
+        chapter_to: Optional[int] = None,
+        only_approved: bool = False,
+        strip_notes: bool = False,
+    ) -> bytes:
         """Packages the project manuscript into a valid, standards-compliant EPUB 3 archive."""
         import io
         import zipfile
@@ -81,7 +120,7 @@ class ExportService:
         title = escape(project.title or "Untitled Novel")
         date_str = timezone.now().strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        chapters = list(project.chapters.prefetch_related("drafts").order_by("chapter_number"))
+        chapters = ExportService._filter_chapters(project, chapter_from, chapter_to, only_approved)
         active_ids = {ch.active_draft_id for ch in chapters if ch.active_draft_id}
         active_drafts = (
             {d.id: d for d in DraftArtifact.objects.filter(id__in=active_ids)}
@@ -162,7 +201,8 @@ class ExportService:
 
                 body_paragraphs = []
                 if draft and draft.prose_content:
-                    for para in draft.prose_content.split("\n\n"):
+                    cleaned = ExportService._clean_prose(draft.prose_content, strip_notes=strip_notes)
+                    for para in cleaned.split("\n\n"):
                         clean_p = para.strip()
                         if not clean_p:
                             continue
@@ -227,7 +267,13 @@ class ExportService:
         return buffer.getvalue()
 
     @staticmethod
-    def export_docx(project: Project) -> bytes:
+    def export_docx(
+        project: Project,
+        chapter_from: Optional[int] = None,
+        chapter_to: Optional[int] = None,
+        only_approved: bool = False,
+        strip_notes: bool = False,
+    ) -> bytes:
         """Generates a standard manuscript format DOCX file (OpenXML) with title page and double-spaced styling."""
         import io
         import zipfile
@@ -237,7 +283,7 @@ class ExportService:
         title = escape(project.title or "Untitled Novel")
         author_name = escape(project.owner.username if project.owner else "TaleTomo Author")
 
-        chapters = list(project.chapters.prefetch_related("drafts").order_by("chapter_number"))
+        chapters = ExportService._filter_chapters(project, chapter_from, chapter_to, only_approved)
         active_ids = {ch.active_draft_id for ch in chapters if ch.active_draft_id}
         active_drafts = (
             {d.id: d for d in DraftArtifact.objects.filter(id__in=active_ids)}
@@ -321,7 +367,8 @@ class ExportService:
                 )
 
                 if draft and draft.prose_content:
-                    for para in draft.prose_content.split("\n\n"):
+                    cleaned = ExportService._clean_prose(draft.prose_content, strip_notes=strip_notes)
+                    for para in cleaned.split("\n\n"):
                         clean_p = para.strip()
                         if not clean_p:
                             continue
@@ -354,11 +401,17 @@ class ExportService:
         return buffer.getvalue()
 
     @staticmethod
-    def export_webnovel_html(project: Project) -> str:
+    def export_webnovel_html(
+        project: Project,
+        chapter_from: Optional[int] = None,
+        chapter_to: Optional[int] = None,
+        only_approved: bool = False,
+        strip_notes: bool = False,
+    ) -> str:
         """Formats the manuscript with clean, platform-optimized HTML ready for Royal Road / ScribbleHub."""
         from xml.sax.saxutils import escape
 
-        chapters = list(project.chapters.prefetch_related("drafts").order_by("chapter_number"))
+        chapters = ExportService._filter_chapters(project, chapter_from, chapter_to, only_approved)
         active_ids = {ch.active_draft_id for ch in chapters if ch.active_draft_id}
         active_drafts = (
             {d.id: d for d in DraftArtifact.objects.filter(id__in=active_ids)}
@@ -386,7 +439,8 @@ class ExportService:
             parts.append(f'    <h2>Chapter {ch.chapter_number}: {ch_title}</h2>')
 
             if draft and draft.prose_content:
-                for para in draft.prose_content.split("\n\n"):
+                cleaned = ExportService._clean_prose(draft.prose_content, strip_notes=strip_notes)
+                for para in cleaned.split("\n\n"):
                     clean = para.strip()
                     if not clean:
                         continue

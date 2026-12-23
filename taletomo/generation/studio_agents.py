@@ -31,12 +31,14 @@ from taletomo.generation.agent_helpers import (
     audit_voice_and_pov_drift,
     compute_word_count_directive,
     detect_repeated_phrases,
+    format_quality_rubric_block,
     is_generic_chapter_title,
+    record_agent_usage,
 )
 from taletomo.generation.models import DraftArtifact, DraftStatus, GenerationJob, JobStatus
 from taletomo.generation.pipeline import GenerationPipeline
 from taletomo.planning.autopilot import AutoPilotService
-from taletomo.planning.models import AgentLog, Chapter, ChapterPlan, Project, ScenePlan
+from taletomo.planning.models import AgentLog, AgentUsage, ArcSummary, Chapter, ChapterPlan, Project, ScenePlan
 from taletomo.planning.services import PlanningService
 from taletomo.providers.adapters import BaseProviderAdapter, ProviderGateway
 
@@ -102,7 +104,7 @@ class ManagerAgent:
         adapter: Optional[BaseProviderAdapter] = None,
     ) -> Dict[str, Any]:
         if adapter is None:
-            adapter = ProviderGateway.get_adapter(user=project.owner, project=project)
+            adapter = ProviderGateway.get_adapter_with_fallback(user=project.owner, project=project, task="planning")
 
         model_name = None
         if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
@@ -148,6 +150,7 @@ class ManagerAgent:
                 max_tokens=450,
                 temperature=0.2,
                 retries=1,
+                usage_ctx={"project": project, "role": "manager", "chapter_number": chapter.chapter_number},
             )
             steps = cls.sanitize_steps(
                 validated.steps,
@@ -196,12 +199,13 @@ class ManagerAgent:
             }
         reader_score = int(reader_critique.get("score") or threshold)
         if adapter is None:
-            adapter = ProviderGateway.get_adapter(user=project.owner, project=project)
+            adapter = ProviderGateway.get_adapter_with_fallback(user=project.owner, project=project, task="planning")
 
         model_name = None
         if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
             model_name = adapter.config.get_model_for_task("planning")
 
+        rubric_block = format_quality_rubric_block(project)
         prompt = (
             "TASK: MANAGER_FINAL_QA\n"
             f"Novel: {project.title} | Genre: {project.genre} | Tone: {project.tone}\n"
@@ -212,7 +216,8 @@ class ManagerAgent:
             f"Reader weaknesses: {'; '.join(reader_critique.get('weaknesses') or []) or 'None'}\n"
             f"Editor warnings: {warnings_count} | Repeated phrases: {', '.join(repeated_phrases or []) or 'None'} | "
             f"Voice/POV flags: {'; '.join(voice_warnings or []) or 'None'}\n"
-            f"Author Direction: {(project.auto_run_steering_note or '').strip()[:260] or 'None'}\n\n"
+            f"Author Direction: {(project.auto_run_steering_note or '').strip()[:260] or 'None'}\n"
+            f"{rubric_block}\n"
             "EXCERPT (opening + ending):\n"
             f"{(prose or '')[:900]}\n...\n{(prose or '')[-900:]}\n\n"
             "As Managing Showrunner, decide final sign-off. Even if Reader met the threshold (e.g. 8/10), "
@@ -236,6 +241,7 @@ class ManagerAgent:
                 max_tokens=360,
                 temperature=0.2,
                 retries=1,
+                usage_ctx={"project": project, "role": "manager", "chapter_number": chapter.chapter_number},
             )
             return {
                 "approve": bool(validated.approve),
@@ -267,7 +273,7 @@ class ResearcherAgent:
         adapter: Optional[BaseProviderAdapter] = None,
     ) -> Dict[str, Any]:
         if adapter is None:
-            adapter = ProviderGateway.get_adapter(user=project.owner, project=project)
+            adapter = ProviderGateway.get_adapter_with_fallback(user=project.owner, project=project, task="planning")
 
         model_name = None
         if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
@@ -306,6 +312,7 @@ class ResearcherAgent:
             max_tokens=700,
             temperature=0.2,
             retries=1,
+            usage_ctx={"project": project, "role": "researcher", "chapter_number": chapter.chapter_number},
         )
         return validated.model_dump()
 
@@ -360,7 +367,7 @@ class ArchitectPlannerAgent:
     ) -> ChapterPlan:
         project = chapter.project
         if adapter is None:
-            adapter = ProviderGateway.get_adapter(user=project.owner, project=project)
+            adapter = ProviderGateway.get_adapter_with_fallback(user=project.owner, project=project, task="planning")
 
         model_name = None
         if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
@@ -385,9 +392,29 @@ class ArchitectPlannerAgent:
         bible = getattr(project, "bible", None)
         setting = bible.world_setting[:400] if bible else ""
         ledger = project.story_ledger or {}
+        ledger_clean = {k: v for k, v in ledger.items() if k != "arc_summaries"}
         ledger_block = (
-            f"\nStory Ledger (current canon state):\n{json.dumps(ledger, ensure_ascii=False)}\n"
-            if ledger
+            f"\nStory Ledger (current canon state):\n{json.dumps(ledger_clean, ensure_ascii=False)}\n"
+            if ledger_clean
+            else ""
+        )
+        arc_rows = list(ArcSummary.objects.filter(project=project).order_by("-is_locked", "-end_chapter")[:8])
+        if arc_rows:
+            arc_rows.sort(key=lambda a: a.start_chapter)
+            arc_lines = [
+                f"- {a.range_label}{' [pinned]' if a.is_locked else ''}: {a.summary[:400]}"
+                for a in arc_rows
+                if a.summary
+            ]
+        else:
+            arc_lines = [
+                f"- {a.get('range', 'Arc')}: {str(a.get('summary', ''))[:400]}"
+                for a in (ledger.get("arc_summaries") or [])[-6:]
+                if isinstance(a, dict) and a.get("summary")
+            ]
+        arc_summary_block = (
+            "\nLong-Horizon Arc Summaries:\n" + "\n".join(arc_lines) + "\n"
+            if arc_lines
             else ""
         )
         # #6: Surface dormant plot threads & unused Chekhov's Guns so subplots aren't forgotten
@@ -423,6 +450,7 @@ class ArchitectPlannerAgent:
             f"Chapter Number: {chapter.chapter_number} of {project.target_chapters}\n"
             f"Target Words: ~{target_words}\n"
             f"{ledger_block}"
+            f"{arc_summary_block}"
             f"{dormant_block}"
             f"{chapter_note_block}"
             f"{steering_block}\n"
@@ -455,6 +483,7 @@ class ArchitectPlannerAgent:
             max_tokens=1500,
             temperature=0.4,
             retries=1,
+            usage_ctx={"project": project, "role": "architect", "chapter_number": chapter.chapter_number},
         )
 
         plan, _ = ChapterPlan.objects.get_or_create(
@@ -505,18 +534,20 @@ class ReaderCriticAgent:
     ) -> Dict[str, Any]:
         project = chapter.project
         if adapter is None:
-            adapter = ProviderGateway.get_adapter(user=project.owner, project=project)
+            adapter = ProviderGateway.get_adapter_with_fallback(user=project.owner, project=project, task="critique")
 
         model_name = None
         if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
             model_name = adapter.config.get_model_for_task("critique")
 
         steering_block = f"\nAuthor Steering Direction:\n{steering_note.strip()}\n" if steering_note.strip() else ""
+        rubric_block = format_quality_rubric_block(project)
         prompt = (
             "TASK: READER_CRITIC_REVIEW\n"
             f"Novel: {project.title} | Genre: {project.genre} | Tone: {project.tone}\n"
             f"Chapter {chapter.chapter_number}: {chapter.title or 'Untitled'}\n"
-            f"{steering_block}\n"
+            f"{steering_block}"
+            f"{rubric_block}\n"
             "Read the chapter draft below as an engaged, demanding web-novel reader.\n"
             "Return ONLY valid JSON with these exact keys:\n"
             "{\n"
@@ -545,6 +576,7 @@ class ReaderCriticAgent:
             temperature=0.2,
             response_format={"type": "json_object"},
         )
+        record_agent_usage(project, "reader", resp, chapter_number=chapter.chapter_number, adapter=adapter)
         data = _extract_json_object(resp.content)
 
         def _score(key: str, default: int = 7) -> int:
@@ -580,7 +612,7 @@ class EditorRevisionAgent:
     ) -> str:
         project = chapter.project
         if adapter is None:
-            adapter = ProviderGateway.get_adapter(user=project.owner, project=project)
+            adapter = ProviderGateway.get_adapter_with_fallback(user=project.owner, project=project, task="copilot")
 
         model_name = None
         if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
@@ -651,6 +683,7 @@ class EditorRevisionAgent:
             max_tokens=max_tokens,
             temperature=0.6,
         )
+        record_agent_usage(project, "editor", resp, chapter_number=chapter.chapter_number, adapter=adapter)
         revised = (resp.content or "").strip()
         return revised if len(revised.split()) >= 50 else prose
 
@@ -667,7 +700,7 @@ class WorldStewardAgent:
         adapter: Optional[BaseProviderAdapter] = None,
     ) -> Dict[str, Any]:
         if adapter is None:
-            adapter = ProviderGateway.get_adapter(user=project.owner, project=project)
+            adapter = ProviderGateway.get_adapter_with_fallback(user=project.owner, project=project, task="extraction")
 
         model_name = None
         if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
@@ -725,6 +758,7 @@ class WorldStewardAgent:
             max_tokens=1600,
             temperature=0.1,
             retries=1,
+            usage_ctx={"project": project, "role": "steward", "chapter_number": chapter.chapter_number},
         )
 
         ledger_in = data.get("ledger")
@@ -979,6 +1013,48 @@ class AutonomousNovelRunner:
             return True
 
     @classmethod
+    def dispatch_autorun(cls, project: Project, user, prefer_celery: Optional[bool] = None) -> tuple[bool, str]:
+        """Dispatches Auto-Run via Celery queue when broker is configured, otherwise local daemon thread."""
+        from django.conf import settings
+
+        use_celery = prefer_celery
+        if use_celery is None:
+            broker = bool(getattr(settings, "CELERY_BROKER_URL", ""))
+            eager = bool(getattr(settings, "CELERY_ALWAYS_EAGER", False))
+            flag = bool(getattr(settings, "AUTO_RUN_USE_CELERY", False))
+            use_celery = flag and broker and not eager
+
+        if use_celery:
+            try:
+                from taletomo.generation.tasks import run_autorun_batch_task
+
+                project.auto_run_status = Project.AutoRunStatus.RUNNING
+                project.auto_run_stop_requested = False
+                project.auto_run_error = ""
+                project.auto_run_heartbeat = timezone.now()
+                project.save(
+                    update_fields=[
+                        "auto_run_status",
+                        "auto_run_stop_requested",
+                        "auto_run_error",
+                        "auto_run_heartbeat",
+                        "updated_at",
+                    ]
+                )
+                run_autorun_batch_task.delay(str(project.id), user.pk)
+                cls.log_event(
+                    project,
+                    "system",
+                    f"Auto-Run queued on Celery worker (target: Ch {project.auto_run_target_chapter}, gate: {project.auto_run_quality_threshold}/10).",
+                )
+                return True, "celery"
+            except Exception as exc:
+                logger.warning("Celery Auto-Run dispatch failed, falling back to thread: %s", exc)
+
+        started = cls.start_background(project, user)
+        return started, "thread"
+
+    @classmethod
     def request_pause(cls, project: Project):
         project.auto_run_stop_requested = True
         project.auto_run_status = Project.AutoRunStatus.PAUSED
@@ -1076,6 +1152,7 @@ class AutonomousNovelRunner:
             max_tokens=40,
             temperature=0.5,
         )
+        record_agent_usage(project, "architect", resp, chapter_number=chapter.chapter_number, adapter=adapter)
         candidate = (resp.content or "").strip().strip('"\'').splitlines()[0].strip()[:180]
         candidate = re.sub(r"^(?:chapter|ch\.?)\s*\d+\s*[:\-–—]?\s*", "", candidate, flags=re.IGNORECASE).strip()
         if candidate and not is_generic_chapter_title(candidate):
@@ -1122,22 +1199,91 @@ class AutonomousNovelRunner:
         return str(out_path)
 
     @classmethod
-    def maybe_update_arc_summary(
+    def get_project_usage_summary(cls, project: Project) -> Dict[str, Any]:
+        """Aggregates Writer GenerationJob usage + direct AgentUsage rows into true total spend."""
+        from decimal import Decimal
+        from django.db.models import Count, Sum
+
+        writer_agg = GenerationJob.objects.filter(project=project).aggregate(
+            tokens=Sum("confirmed_tokens"),
+            cost=Sum("confirmed_cost"),
+            calls=Count("id"),
+        )
+        writer_tokens = int(writer_agg["tokens"] or 0)
+        writer_cost = Decimal(str(writer_agg["cost"] or "0"))
+        writer_calls = int(writer_agg["calls"] or 0)
+
+        agent_rows = list(
+            AgentUsage.objects.filter(project=project)
+            .values("role")
+            .annotate(tokens=Sum("total_tokens"), cost=Sum("cost_usd"), calls=Count("id"))
+            .order_by("-tokens")
+        )
+        agent_tokens = sum(int(r["tokens"] or 0) for r in agent_rows)
+        agent_cost = sum((Decimal(str(r["cost"] or "0")) for r in agent_rows), Decimal("0"))
+
+        by_role: List[Dict[str, Any]] = []
+        if writer_tokens or writer_cost or writer_calls:
+            by_role.append({
+                "role": "writer",
+                "tokens": writer_tokens,
+                "cost_usd": float(writer_cost),
+                "calls": writer_calls,
+            })
+        for r in agent_rows:
+            by_role.append({
+                "role": r["role"],
+                "tokens": int(r["tokens"] or 0),
+                "cost_usd": float(Decimal(str(r["cost"] or "0"))),
+                "calls": int(r["calls"] or 0),
+            })
+        by_role.sort(key=lambda x: (-x["tokens"], x["role"]))
+
+        approved_count = project.chapters.filter(status__in=[Chapter.Status.APPROVED, Chapter.Status.LOCKED]).count()
+        total_tokens = writer_tokens + agent_tokens
+        total_cost = writer_cost + agent_cost
+        return {
+            "total_tokens": total_tokens,
+            "writer_tokens": writer_tokens,
+            "agent_tokens": agent_tokens,
+            "total_cost_usd": float(total_cost),
+            "avg_tokens": int(total_tokens / approved_count) if approved_count else 0,
+            "by_role": by_role,
+        }
+
+    @classmethod
+    def _sync_ledger_arc_summaries(cls, project: Project) -> None:
+        rows = list(ArcSummary.objects.filter(project=project).order_by("-end_chapter")[:12])
+        rows.sort(key=lambda a: a.start_chapter)
+        ledger = dict(project.story_ledger or {})
+        ledger["arc_summaries"] = [
+            {"range": a.range_label, "summary": a.summary[:600], "locked": a.is_locked}
+            for a in rows
+        ]
+        project.story_ledger = ledger
+        project.save(update_fields=["story_ledger", "updated_at"])
+
+    @classmethod
+    def regenerate_arc_summary(
         cls,
         project: Project,
-        chapter_number: int,
+        start_ch: int,
+        end_ch: int,
         adapter: Optional[BaseProviderAdapter] = None,
-        interval: int = 25,
+        force: bool = False,
     ) -> Optional[str]:
-        """Rolls up every N chapters into a compact Arc Summary for 800-chapter long-horizon coherence."""
-        if chapter_number <= 0 or chapter_number % interval != 0:
-            return None
-        start_ch = max(1, chapter_number - interval + 1)
+        """Generates or refreshes an ArcSummary row (honors is_locked unless force=True)."""
+        existing = ArcSummary.objects.filter(
+            project=project, start_chapter=start_ch, end_chapter=end_ch
+        ).first()
+        if existing and existing.is_locked and not force:
+            return existing.summary
+
         chapters = list(
             Chapter.objects.filter(
                 project=project,
                 chapter_number__gte=start_ch,
-                chapter_number__lte=chapter_number,
+                chapter_number__lte=end_ch,
             )
             .order_by("chapter_number")
             .values("chapter_number", "title", "current_summary")
@@ -1149,13 +1295,13 @@ class AutonomousNovelRunner:
             for c in chapters
         )
         if adapter is None:
-            adapter = ProviderGateway.get_adapter(user=project.owner, project=project)
+            adapter = ProviderGateway.get_adapter_with_fallback(user=project.owner, project=project, task="extraction")
         model_name = None
         if hasattr(adapter, "config") and adapter.config and hasattr(adapter.config, "get_model_for_task"):
             model_name = adapter.config.get_model_for_task("extraction")
         resp = adapter.generate_text(
             prompt=(
-                f"Summarize Chapters {start_ch}–{chapter_number} of '{project.title}' in 3–5 concise sentences "
+                f"Summarize Chapters {start_ch}–{end_ch} of '{project.title}' in 3–5 concise sentences "
                 "capturing key wins, losses, irreversible twists, and unresolved promises:\n\n"
                 f"{digest}"
             ),
@@ -1164,23 +1310,45 @@ class AutonomousNovelRunner:
             max_tokens=400,
             temperature=0.2,
         )
+        record_agent_usage(project, "archivist", resp, chapter_number=end_ch, adapter=adapter)
         summary = (resp.content or "").strip()
         if not summary:
             return None
-        ledger = dict(project.story_ledger or {})
-        arc_summaries = list(ledger.get("arc_summaries") or [])
-        arc_summaries.append({"range": f"Ch {start_ch}-{chapter_number}", "summary": summary[:600]})
-        ledger["arc_summaries"] = arc_summaries[-12:]
-        project.story_ledger = ledger
-        project.save(update_fields=["story_ledger", "updated_at"])
+        ArcSummary.objects.update_or_create(
+            project=project,
+            start_chapter=start_ch,
+            end_chapter=end_ch,
+            defaults={"summary": summary[:1200]},
+        )
+        cls._sync_ledger_arc_summaries(project)
         cls.log_event(
             project,
             "system",
-            f"Saved long-horizon Arc Summary for Ch {start_ch}–{chapter_number}.",
-            chapter_number=chapter_number,
+            f"Saved long-horizon Arc Summary for Ch {start_ch}–{end_ch}.",
+            chapter_number=end_ch,
             detail=summary[:300],
         )
         return summary
+
+    @classmethod
+    def maybe_update_arc_summary(
+        cls,
+        project: Project,
+        chapter_number: int,
+        adapter: Optional[BaseProviderAdapter] = None,
+        interval: int = 25,
+    ) -> Optional[str]:
+        """Rolls up every N chapters into an editable, lockable ArcSummary for long-horizon coherence."""
+        if chapter_number <= 0 or chapter_number % interval != 0:
+            return None
+        start_ch = max(1, chapter_number - interval + 1)
+        return cls.regenerate_arc_summary(
+            project=project,
+            start_ch=start_ch,
+            end_ch=chapter_number,
+            adapter=adapter,
+            force=False,
+        )
 
     @classmethod
     def _recent_chapter_texts(cls, project: Project, chapter_number: int, limit: int = 5) -> List[str]:
@@ -1209,8 +1377,11 @@ class AutonomousNovelRunner:
     ) -> Dict[str, Any]:
         """Executes a Manager-orchestrated specialist workflow on a single chapter."""
         project.refresh_from_db()
-        if adapter is None:
-            adapter = ProviderGateway.get_adapter(user=user, project=project)
+        planning_adapter = adapter or ProviderGateway.get_adapter_with_fallback(user=user, project=project, task="planning")
+        drafting_adapter = adapter or ProviderGateway.get_adapter_with_fallback(user=user, project=project, task="drafting")
+        critique_adapter = adapter or ProviderGateway.get_adapter_with_fallback(user=user, project=project, task="critique")
+        copilot_adapter = adapter or ProviderGateway.get_adapter_with_fallback(user=user, project=project, task="copilot")
+        extraction_adapter = adapter or ProviderGateway.get_adapter_with_fallback(user=user, project=project, task="extraction")
 
         AutoPilotService.ensure_chapter_contract(chapter)
         needs_arch = ArchitectPlannerAgent.needs_planning(chapter)
@@ -1234,7 +1405,7 @@ class AutonomousNovelRunner:
             chapter=chapter,
             needs_architect=needs_arch,
             has_draft=has_draft,
-            adapter=adapter,
+            adapter=planning_adapter,
         )
         steps = plan_decision["steps"]
         cls.log_event(
@@ -1260,7 +1431,7 @@ class AutonomousNovelRunner:
                     chapter=chapter,
                     focus=plan_decision.get("research_focus", ""),
                     steering_note=project.auto_run_steering_note,
-                    adapter=adapter,
+                    adapter=planning_adapter,
                 )
                 ResearcherAgent.inject_into_plan(chapter, brief)
                 facts_preview = " | ".join(str(f)[:90] for f in (brief.get("key_facts") or [])[:3])
@@ -1293,7 +1464,7 @@ class AutonomousNovelRunner:
                 planned = ArchitectPlannerAgent.plan_chapter(
                     chapter=chapter,
                     steering_note=project.auto_run_steering_note,
-                    adapter=adapter,
+                    adapter=planning_adapter,
                 )
                 chapter.refresh_from_db()
                 cls.log_event(
@@ -1342,7 +1513,7 @@ class AutonomousNovelRunner:
             draft = GenerationPipeline.execute_chapter_generation(
                 job=job,
                 worker_id=f"autorun-{str(project.id)[:8]}",
-                custom_adapter=adapter,
+                custom_adapter=drafting_adapter,
             )
             if not draft or not draft.prose_content.strip():
                 raise RuntimeError(f"Writer agent produced an empty draft for Chapter {chapter.chapter_number}.")
@@ -1354,7 +1525,7 @@ class AutonomousNovelRunner:
             )
             if is_generic_chapter_title(chapter.title):
                 try:
-                    new_title = cls.ensure_chapter_title(chapter, draft.prose_content, adapter=adapter)
+                    new_title = cls.ensure_chapter_title(chapter, draft.prose_content, adapter=extraction_adapter)
                     if not is_generic_chapter_title(new_title):
                         cls.log_event(
                             project,
@@ -1422,7 +1593,7 @@ class AutonomousNovelRunner:
                     chapter=chapter,
                     prose=draft.prose_content,
                     steering_note=project.auto_run_steering_note,
-                    adapter=adapter,
+                    adapter=critique_adapter,
                 )
                 weak_summary = "; ".join(critique.get("weaknesses") or [])
                 cls.log_event(
@@ -1454,7 +1625,7 @@ class AutonomousNovelRunner:
                     warnings_count=warnings_count,
                     repeated_phrases=repeated_phrases,
                     voice_warnings=voice_warnings,
-                    adapter=adapter,
+                    adapter=planning_adapter,
                 )
                 if qa_decision["approve"]:
                     cls.log_event(
@@ -1509,7 +1680,7 @@ class AutonomousNovelRunner:
                 findings=open_findings,
                 reader_critique=critique,
                 steering_note=project.auto_run_steering_note,
-                adapter=adapter,
+                adapter=copilot_adapter,
                 repeated_phrases=repeated_phrases,
             )
             if revised_prose.strip() and revised_prose.strip() != draft.prose_content.strip():
@@ -1534,7 +1705,7 @@ class AutonomousNovelRunner:
                     chapter=chapter,
                     prose=revised_prose,
                     draft_id=str(draft.id),
-                    adapter=adapter,
+                    adapter=extraction_adapter,
                 )
                 revisions_done += 1
             attempt += 1
@@ -1578,7 +1749,7 @@ class AutonomousNovelRunner:
             AutoPilotService.auto_advance_chapter(project, chapter, user)
             cls._carry_lesson_forward(project, chapter.chapter_number, critique.get("next_chapter_note", ""))
             try:
-                cls.maybe_update_arc_summary(project=project, chapter_number=chapter.chapter_number, adapter=adapter)
+                cls.maybe_update_arc_summary(project=project, chapter_number=chapter.chapter_number, adapter=extraction_adapter)
             except Exception as exc:
                 logger.warning("Arc summary rollup failed at ch %s: %s", chapter.chapter_number, exc)
             try:
@@ -1587,7 +1758,7 @@ class AutonomousNovelRunner:
                 logger.warning("Backup snapshot failed at ch %s: %s", chapter.chapter_number, exc)
             try:
                 steward_res = WorldStewardAgent.update_from_chapter(
-                    project=project, chapter=chapter, prose=draft.prose_content, adapter=adapter
+                    project=project, chapter=chapter, prose=draft.prose_content, adapter=extraction_adapter
                 )
                 added = (
                     len(steward_res["added_characters"])
@@ -1619,6 +1790,99 @@ class AutonomousNovelRunner:
                 )
 
         return feedback
+
+    @classmethod
+    def scan_revision_ripple(
+        cls,
+        project: Project,
+        chapter_number: int,
+        old_prose: str,
+        new_prose: str,
+        max_results: int = 12,
+    ) -> List[Dict[str, Any]]:
+        """Deterministic downstream impact scan flagging later chapters that reference altered entities."""
+        terms: List[str] = []
+        seen_norm = set()
+
+        def _add_term(raw: str):
+            val = (raw or "").strip()
+            if len(val) < 3:
+                return
+            key = val.lower()
+            if key not in seen_norm:
+                seen_norm.add(key)
+                terms.append(val)
+
+        for name, aliases in project.characters.values_list("name", "aliases"):
+            _add_term(name)
+            if isinstance(aliases, list):
+                for a in aliases:
+                    _add_term(str(a))
+        for name in project.factions.values_list("name", flat=True):
+            _add_term(name)
+        for name in project.locations.values_list("name", flat=True):
+            _add_term(name)
+        for name in Item.objects.filter(project=project).values_list("name", flat=True):
+            _add_term(name)
+        for title in PlotThread.objects.filter(project=project).values_list("title", flat=True):
+            _add_term(title)
+
+        changed_terms: List[str] = []
+        for term in terms[:120]:
+            pat = re.compile(rf"\b{re.escape(term)}\b", re.IGNORECASE)
+            old_cnt = len(pat.findall(old_prose or ""))
+            new_cnt = len(pat.findall(new_prose or ""))
+            if old_cnt != new_cnt and (old_cnt > 0 or new_cnt > 0):
+                changed_terms.append(term)
+
+        if not changed_terms:
+            return []
+
+        downstream = list(
+            Chapter.objects.filter(project=project, chapter_number__gt=chapter_number)
+            .order_by("chapter_number")[:200]
+        )
+        if not downstream:
+            return []
+
+        draft_ids = [c.active_draft_id for c in downstream if c.active_draft_id]
+        draft_map = {
+            d.id: d.prose_content
+            for d in DraftArtifact.objects.filter(id__in=draft_ids).only("id", "prose_content")
+        }
+
+        compiled = [(t, re.compile(rf"\b{re.escape(t)}\b", re.IGNORECASE)) for t in changed_terms]
+        results: List[Dict[str, Any]] = []
+        for ch in downstream:
+            text = draft_map.get(ch.active_draft_id) or ch.current_summary or ""
+            if not text.strip():
+                continue
+            matched: List[str] = []
+            first_match = None
+            for term, pat in compiled:
+                m = pat.search(text)
+                if m:
+                    matched.append(term)
+                    if first_match is None:
+                        first_match = m
+            if matched:
+                snippet = ""
+                if first_match:
+                    start = max(0, first_match.start() - 45)
+                    end = min(len(text), first_match.end() + 75)
+                    snippet = re.sub(r"\s+", " ", text[start:end]).strip()
+                results.append(
+                    {
+                        "chapter_id": str(ch.id),
+                        "chapter_number": ch.chapter_number,
+                        "title": ch.title or f"Chapter {ch.chapter_number}",
+                        "matched_entities": matched[:5],
+                        "snippet": snippet,
+                    }
+                )
+
+        results.sort(key=lambda r: (-len(r["matched_entities"]), r["chapter_number"]))
+        return results[:max_results]
 
     @classmethod
     def revise_existing_chapter(
@@ -1757,6 +2021,22 @@ class AutonomousNovelRunner:
             adapter=adapter,
         )
 
+        ripple = cls.scan_revision_ripple(
+            project=project,
+            chapter_number=chapter_number,
+            old_prose=draft.prose_content,
+            new_prose=revised_prose,
+        )
+        if ripple:
+            affected_labels = ", ".join(f"Ch {r['chapter_number']}" for r in ripple[:6])
+            cls.log_event(
+                project,
+                "system",
+                f"Impact Ripple Scan flagged {len(ripple)} downstream chapter(s): {affected_labels}.",
+                chapter_number=chapter_number,
+                detail="Check those chapters for entity/continuity drift caused by this revision.",
+            )
+
         cls.log_event(
             project,
             "editor",
@@ -1773,8 +2053,11 @@ class AutonomousNovelRunner:
         )
 
         return {
+            "chapter_id": str(chapter.id),
             "chapter_number": chapter_number,
+            "previous_version": draft.version_number,
             "version_number": new_draft.version_number,
+            "previous_word_count": draft.word_count,
             "word_count": new_draft.word_count,
             "previous_score": pre_critique.get("score"),
             "score": post_critique.get("score"),
@@ -1782,6 +2065,7 @@ class AutonomousNovelRunner:
             "warnings": warnings_count,
             "previous_draft_id": str(draft.id),
             "new_draft_id": str(new_draft.id),
+            "ripple": ripple,
             "changed": True,
         }
 
@@ -1806,27 +2090,24 @@ class AutonomousNovelRunner:
                 logger.info("Auto-run halted by stop/pause request for project %s", project.id)
                 return
 
-            # #7: Enforce optional per-project token & cost stop limits
+            # #7: Enforce optional per-project token & cost stop limits (Writer + ALL agents!)
             token_cap = int(project.auto_run_token_limit or 0)
             cost_cap = project.auto_run_cost_limit_usd or 0
             if token_cap > 0 or cost_cap > 0:
-                from django.db.models import Sum
-                agg = GenerationJob.objects.filter(project=project).aggregate(
-                    tot_tok=Sum("confirmed_tokens"), tot_cost=Sum("confirmed_cost")
-                )
-                used_tokens = int(agg["tot_tok"] or 0)
-                used_cost = agg["tot_cost"] or 0
+                usage = cls.get_project_usage_summary(project)
+                used_tokens = usage["total_tokens"]
+                used_cost = usage["total_cost_usd"]
                 if token_cap > 0 and used_tokens >= token_cap:
                     project.auto_run_status = Project.AutoRunStatus.PAUSED
                     project.auto_run_stop_requested = True
-                    project.auto_run_error = f"Reached token limit ({used_tokens:,} / {token_cap:,} tokens)."
+                    project.auto_run_error = f"Reached token limit ({used_tokens:,} / {token_cap:,} tokens, incl. agents)."
                     project.save(update_fields=["auto_run_status", "auto_run_stop_requested", "auto_run_error", "updated_at"])
                     cls.log_event(project, "system", project.auto_run_error)
                     return
-                if cost_cap > 0 and used_cost >= cost_cap:
+                if cost_cap > 0 and used_cost >= float(cost_cap):
                     project.auto_run_status = Project.AutoRunStatus.PAUSED
                     project.auto_run_stop_requested = True
-                    project.auto_run_error = f"Reached cost limit (${used_cost:.2f} / ${cost_cap:.2f})."
+                    project.auto_run_error = f"Reached cost limit (${used_cost:.4f} / ${float(cost_cap):.2f}, incl. agents)."
                     project.save(update_fields=["auto_run_status", "auto_run_stop_requested", "auto_run_error", "updated_at"])
                     cls.log_event(project, "system", project.auto_run_error)
                     return

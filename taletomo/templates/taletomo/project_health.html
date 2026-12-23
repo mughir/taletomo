@@ -1,0 +1,116 @@
+{% extends "base.html" %}
+
+{% block title %}Health Check — {{ project.title }}{% endblock %}
+
+{% block content %}
+<header class="page-head" style="display:flex;justify-content:space-between;align-items:flex-end;gap:14px;flex-wrap:wrap;margin-bottom:14px;">
+  <div>
+    <p class="eyebrow-pill" style="margin-bottom:6px;">Manuscript diagnostics</p>
+    <h1 style="font-size:1.95rem;margin:0;">Chapter Health Check</h1>
+    <p style="margin:4px 0 0;color:var(--ink-soft);">Zero-cost audit flagging generic titles, length outliers, open blockers, low Reader scores (below {{ threshold }}/10), and repeated phrases.</p>
+  </div>
+  <div style="display:flex;gap:8px;">
+    <a href="{% url 'taletomo:project_studio' project.id %}" class="btn btn-secondary btn-sm">← Agent Studio</a>
+    <a href="{% url 'taletomo:project_outline' project.id %}" class="btn btn-secondary btn-sm">Outline</a>
+  </div>
+</header>
+
+{% include "taletomo/_project_subnav.html" with active_tab="outline" %}
+
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-bottom:16px;">
+  <div class="card" style="padding:12px 14px;">
+    <small style="color:var(--ink-faint);font-size:0.7rem;text-transform:uppercase;font-weight:700;">Audited</small>
+    <div style="font-size:1.4rem;font-weight:700;">{{ counts.total }}</div>
+  </div>
+  <div class="card" style="padding:12px 14px;">
+    <small style="color:var(--ink-faint);font-size:0.7rem;text-transform:uppercase;font-weight:700;">Healthy</small>
+    <div style="font-size:1.4rem;font-weight:700;color:var(--success);">{{ counts.healthy }}</div>
+  </div>
+  <div class="card" style="padding:12px 14px;">
+    <small style="color:var(--ink-faint);font-size:0.7rem;text-transform:uppercase;font-weight:700;">Needs Polish</small>
+    <div style="font-size:1.4rem;font-weight:700;color:var(--warning);">{{ counts.issues }}</div>
+  </div>
+  <div class="card" style="padding:12px 14px;">
+    <small style="color:var(--ink-faint);font-size:0.7rem;text-transform:uppercase;font-weight:700;">Blockers</small>
+    <div style="font-size:1.4rem;font-weight:700;color:{% if counts.blockers %}var(--danger){% else %}var(--ink){% endif %};">{{ counts.blockers }}</div>
+  </div>
+  <div class="card" style="padding:12px 14px;">
+    <small style="color:var(--ink-faint);font-size:0.7rem;text-transform:uppercase;font-weight:700;">Word Outliers</small>
+    <div style="font-size:1.4rem;font-weight:700;">{{ counts.outliers }}</div>
+  </div>
+  <div class="card" style="padding:12px 14px;">
+    <small style="color:var(--ink-faint);font-size:0.7rem;text-transform:uppercase;font-weight:700;">Generic Titles</small>
+    <div style="font-size:1.4rem;font-weight:700;">{{ counts.generic_titles }}</div>
+  </div>
+</div>
+
+<div class="card" style="padding:0;overflow:hidden;">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--hairline-soft);background:var(--paper-deep);">
+    <div class="autorun-filters">
+      <a href="?filter=all" class="autorun-filter-chip {% if issue_filter == 'all' %}active{% endif %}">All ({{ counts.total }})</a>
+      <a href="?filter=issues" class="autorun-filter-chip {% if issue_filter == 'issues' %}active{% endif %}">Issues Only ({{ counts.issues }})</a>
+      <a href="?filter=blockers" class="autorun-filter-chip {% if issue_filter == 'blockers' %}active{% endif %}">Blockers ({{ counts.blockers }})</a>
+      <a href="?filter=outliers" class="autorun-filter-chip {% if issue_filter == 'outliers' %}active{% endif %}">Outliers ({{ counts.outliers }})</a>
+      <a href="?filter=titles" class="autorun-filter-chip {% if issue_filter == 'titles' %}active{% endif %}">Generic Titles ({{ counts.generic_titles }})</a>
+      <a href="?filter=score" class="autorun-filter-chip {% if issue_filter == 'score' %}active{% endif %}">Low Score ({{ counts.low_scores }})</a>
+    </div>
+  </div>
+
+  {% if rows %}
+    <div class="table-wrap">
+      <table style="width:100%;border-collapse:collapse;font-size:0.86rem;">
+        <thead>
+          <tr style="border-bottom:1px solid var(--hairline);text-align:left;color:var(--ink-faint);font-size:0.72rem;text-transform:uppercase;letter-spacing:0.05em;">
+            <th style="padding:10px 14px;">Chapter</th>
+            <th style="padding:10px 14px;">Words / Target</th>
+            <th style="padding:10px 14px;">Score</th>
+            <th style="padding:10px 14px;">Flags</th>
+            <th style="padding:10px 14px;text-align:right;">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in rows %}
+            <tr style="border-bottom:1px solid var(--hairline-soft);">
+              <td style="padding:10px 14px;">
+                <strong>Ch {{ row.chapter.chapter_number }}</strong>: {{ row.chapter.title|default:"Untitled" }}
+                {% if row.version %}<span style="color:var(--ink-faint);font-size:0.74rem;">· v{{ row.version }}</span>{% endif %}
+              </td>
+              <td style="padding:10px 14px;white-space:nowrap;">
+                <span style="color:{% if row.is_outlier %}var(--warning){% else %}var(--ink){% endif %};font-weight:{% if row.is_outlier %}650{% else %}400{% endif %};">{{ row.words }}</span>
+                <span style="color:var(--ink-faint);">/ {{ row.target_words }}</span>
+              </td>
+              <td style="padding:10px 14px;white-space:nowrap;">
+                {% if row.score is not None %}
+                  <span class="badge {% if row.low_score %}badge-blocker{% else %}badge-success{% endif %}">{{ row.score }}/10</span>
+                {% else %}
+                  <span style="color:var(--ink-faint);">—</span>
+                {% endif %}
+              </td>
+              <td style="padding:10px 14px;">
+                {% if row.tags %}
+                  <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                    {% for kind, label in row.tags %}
+                      <span class="badge {% if kind == 'blocker' or kind == 'score' %}badge-blocker{% elif kind == 'outlier' or kind == 'title' %}badge-warning{% else %}badge-subtle{% endif %}" style="font-size:0.72rem;">{{ label }}</span>
+                    {% endfor %}
+                  </div>
+                {% else %}
+                  <span class="badge badge-success" style="font-size:0.72rem;">Healthy</span>
+                {% endif %}
+              </td>
+              <td style="padding:10px 14px;text-align:right;white-space:nowrap;">
+                <a href="{% url 'taletomo:chapter_edit' project.id row.chapter.id %}" class="btn btn-quiet btn-sm">Edit</a>
+                <a href="{% url 'taletomo:chapter_read' project.id row.chapter.id %}" class="btn btn-quiet btn-sm">Read</a>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <div class="quiet-empty" style="padding:28px;">
+      <p>No chapters match this filter.</p>
+      <span>All audited chapters look clean!</span>
+    </div>
+  {% endif %}
+</div>
+{% endblock %}

@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator
+from decimal import Decimal
 from django.db import models
 from taletomo.core.models import UUIDModel
 
@@ -127,6 +128,21 @@ class Project(UUIDModel):
     auto_run_log = models.JSONField(default=list, blank=True)
     auto_run_heartbeat = models.DateTimeField(null=True, blank=True)
     story_ledger = models.JSONField(default=dict, blank=True)
+    auto_run_role_providers = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Optional per-task ProviderConfig UUID overrides for multi-agent runs.",
+    )
+    quality_rubric = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Optional rubric weights and pinned golden excerpt for Reader & Final QA.",
+    )
+    export_presets = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="Saved export filter presets (format, chapter range, approved-only, strip notes).",
+    )
     auto_run_error = models.TextField(blank=True, default="")
 
 
@@ -164,6 +180,61 @@ class AgentLog(UUIDModel):
             "message": self.message,
             "detail": self.detail,
         }
+
+
+class AgentUsage(UUIDModel):
+    """Per-call token and cost ledger for direct multi-agent LLM calls."""
+
+    project = models.ForeignKey(
+        Project, on_delete=models.CASCADE, related_name="agent_usages"
+    )
+    chapter_number = models.PositiveIntegerField(null=True, blank=True, db_index=True)
+    role = models.CharField(max_length=24, db_index=True)
+    provider_name = models.CharField(max_length=100, blank=True, default="")
+    model_name = models.CharField(max_length=120, blank=True, default="")
+    prompt_tokens = models.PositiveIntegerField(default=0)
+    completion_tokens = models.PositiveIntegerField(default=0)
+    total_tokens = models.PositiveIntegerField(default=0)
+    cost_usd = models.DecimalField(
+        max_digits=10, decimal_places=6, default=Decimal("0.000000")
+    )
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["project", "role", "created_at"]),
+            models.Index(fields=["project", "chapter_number"]),
+        ]
+
+    def __str__(self):
+        return f"{self.role} ch{self.chapter_number or '-'} ({self.total_tokens} tok, ${self.cost_usd})"
+
+
+class ArcSummary(UUIDModel):
+    """Editable, lockable long-horizon rolling summary covering a range of chapters."""
+
+    project = models.ForeignKey(
+        Project, on_delete=models.CASCADE, related_name="arc_summaries"
+    )
+    start_chapter = models.PositiveIntegerField()
+    end_chapter = models.PositiveIntegerField()
+    summary = models.TextField(blank=True, default="")
+    is_locked = models.BooleanField(
+        default=False,
+        help_text="Pinned summaries are never overwritten by automatic rollups.",
+    )
+
+    class Meta:
+        ordering = ["start_chapter", "end_chapter"]
+        unique_together = ("project", "start_chapter", "end_chapter")
+
+    @property
+    def range_label(self) -> str:
+        return f"Ch {self.start_chapter}-{self.end_chapter}"
+
+    def __str__(self):
+        lock = " [Locked]" if self.is_locked else ""
+        return f"{self.project.title} {self.range_label}{lock}"
 
 
 class SeriesBible(UUIDModel):

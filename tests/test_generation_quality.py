@@ -344,7 +344,7 @@ def test_openai_adapter_persistent_connection_failure_raises():
 
     with pytest.raises(RuntimeError, match="could not be reached"):
         _adapter_with_handler(handler).generate_text(prompt="hello", max_tokens=10)
-    assert calls["n"] == 2  # exactly one retry, no more
+    assert calls["n"] == 4  # initial attempt + max_retries (3), bounded exponential backoff
 
 
 @pytest.mark.django_db

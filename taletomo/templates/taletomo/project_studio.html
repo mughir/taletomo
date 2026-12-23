@@ -10,7 +10,11 @@
 
 {% include "taletomo/_project_subnav.html" with active_tab="studio" %}
 
-<div id="autorun-studio" data-status-url="{% url 'taletomo:project_autorun_status' project.id %}" data-status="{{ project.auto_run_status }}">
+<div id="autorun-studio"
+     data-status-url="{% url 'taletomo:project_autorun_status' project.id %}"
+     data-stream-url="{% url 'taletomo:project_autorun_stream' project.id %}"
+     data-export-url="{% url 'taletomo:project_autorun_logs_export' project.id %}"
+     data-status="{{ project.auto_run_status }}">
   <div class="card" style="padding:14px 18px;margin-bottom:16px;">
     <div class="autorun-studio-head" style="margin-bottom:10px;align-items:center;">
       <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
@@ -83,6 +87,16 @@
             <button type="button" class="autorun-filter-chip" data-role="author">Author</button>
             <button type="button" class="autorun-filter-chip" data-role="system">Sys</button>
           </div>
+          <div style="display:flex;align-items:center;gap:6px;width:100%;padding-top:4px;border-top:1px solid var(--hairline-soft);">
+            <input id="autorun-search-input" type="search" placeholder="Search thoughts…" aria-label="Search agent thoughts" style="flex:1;min-width:0;padding:4px 9px;border-radius:8px;border:1px solid var(--hairline);background:var(--paper-raised);color:var(--ink);font-size:0.75rem;">
+            <span id="autorun-stream-pill" class="badge badge-subtle" style="font-size:0.68rem;flex-shrink:0;">Ready</span>
+            <a id="autorun-export-md" href="{% url 'taletomo:project_autorun_logs_export' project.id %}?format=md" class="btn btn-quiet btn-sm" style="padding:3px 7px;font-size:0.72rem;flex-shrink:0;" title="Export filtered thoughts as Markdown">MD</a>
+            <a id="autorun-export-json" href="{% url 'taletomo:project_autorun_logs_export' project.id %}?format=json" class="btn btn-quiet btn-sm" style="padding:3px 7px;font-size:0.72rem;flex-shrink:0;" title="Export filtered thoughts as JSON">JSON</a>
+          </div>
+        </div>
+
+        <div id="autorun-load-more-wrap" style="display:none;text-align:center;padding:6px 12px;border-bottom:1px solid var(--hairline-soft);background:var(--paper-deep);">
+          <button type="button" id="autorun-load-more-btn" class="btn btn-quiet btn-sm" style="font-size:0.74rem;padding:2px 10px;">Load older thoughts</button>
         </div>
 
         <div id="autorun-console" class="autorun-feed" style="height:calc(100vh - 360px);min-height:280px;max-height:480px;">
@@ -132,13 +146,22 @@
           <div class="ledger-mini-row">
             <div class="ledger-mini-stat"><small>Issues</small><strong id="ledger-issues">{{ open_findings }}</strong></div>
             <div class="ledger-mini-stat"><small>Tokens</small><strong id="ledger-total-tokens">{{ telemetry.total_tokens }}</strong></div>
-            <div class="ledger-mini-stat"><small>Avg / Ch</small><strong id="ledger-avg-tokens">{{ telemetry.avg_tokens }}</strong></div>
+            <div class="ledger-mini-stat"><small>Cost</small><strong id="ledger-total-cost">${{ telemetry.total_cost_usd|floatformat:4 }}</strong></div>
+          </div>
+          <div id="ledger-role-breakdown" style="margin-top:10px;display:flex;flex-direction:column;gap:4px;">
+            {% for r in telemetry.by_role %}
+              <div style="display:flex;justify-content:space-between;font-size:0.74rem;color:var(--ink-soft);padding:3px 6px;border-radius:6px;background:var(--paper-deep);">
+                <span style="font-weight:600;color:var(--ink);text-transform:capitalize;">{{ r.role }} ({{ r.calls }})</span>
+                <span>{{ r.tokens }} tok · ${{ r.cost_usd|floatformat:4 }}</span>
+              </div>
+            {% endfor %}
           </div>
           <div id="ledger-holdings" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;">
             {% for h in story_ledger.holdings %}
               <span class="badge badge-subtle">{{ h }}</span>
             {% endfor %}
           </div>
+          <a href="{% url 'taletomo:project_memory' project.id %}" class="btn btn-secondary btn-sm" style="width:100%;margin-top:12px;">Edit Story Memory &amp; Arcs ({{ arc_summary_count }}) →</a>
         </div>
 
         <div class="studio-tab-pane" data-pane="settings">
@@ -167,6 +190,38 @@
             <label class="autorun-field" style="margin-bottom:10px;">Author Direction
               <textarea name="steering_note" rows="4" class="form-control" placeholder="Injected into Architect, Writer, Editor &amp; Reader.">{{ project.auto_run_steering_note }}</textarea>
             </label>
+            <details style="margin-bottom:10px;border:1px solid var(--hairline-soft);border-radius:10px;padding:8px 10px;background:var(--paper-deep);">
+              <summary style="cursor:pointer;font-size:0.78rem;font-weight:650;color:var(--ink);">Quality Rubric &amp; Reference Excerpt</summary>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px;">
+                <label class="autorun-field">Hook % <input type="number" name="rubric_hook" min="0" max="100" value="{{ rubric.hook }}" placeholder="25" class="form-control"></label>
+                <label class="autorun-field">Pacing % <input type="number" name="rubric_pacing" min="0" max="100" value="{{ rubric.pacing }}" placeholder="25" class="form-control"></label>
+                <label class="autorun-field">Payoff % <input type="number" name="rubric_payoff" min="0" max="100" value="{{ rubric.payoff }}" placeholder="25" class="form-control"></label>
+                <label class="autorun-field">Voice % <input type="number" name="rubric_voice" min="0" max="100" value="{{ rubric.voice }}" placeholder="25" class="form-control"></label>
+              </div>
+              <label class="autorun-field" style="margin-top:8px;">Pinned 9/10 Voice Excerpt
+                <textarea name="rubric_golden_excerpt" rows="3" class="form-control" placeholder="Paste a short passage exemplifying this novel's ideal prose and pacing.">{{ rubric.golden_excerpt }}</textarea>
+              </label>
+              <label class="autorun-field" style="margin-top:8px;">Penalty Focus
+                <input type="text" name="rubric_avoid_note" value="{{ rubric.avoid_note }}" placeholder="e.g. Penalize info-dumps and flat endings" class="form-control">
+              </label>
+            </details>
+            {% if providers|length > 1 %}
+              <details style="margin-bottom:10px;border:1px solid var(--hairline-soft);border-radius:10px;padding:8px 10px;background:var(--paper-deep);">
+                <summary style="cursor:pointer;font-size:0.78rem;font-weight:650;color:var(--ink);">Per-role provider routing &amp; failover</summary>
+                <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+                  {% for row in role_provider_rows %}
+                    <label class="autorun-field">{{ row.label }}
+                      <select name="provider_{{ row.task }}" class="form-control">
+                        <option value="">Default (auto-failover)</option>
+                        {% for prov in providers %}
+                          <option value="{{ prov.id }}" {% if row.selected == prov.id|stringformat:'s' %}selected{% endif %}>{{ prov.name }}</option>
+                        {% endfor %}
+                      </select>
+                    </label>
+                  {% endfor %}
+                </div>
+              </details>
+            {% endif %}
             <button type="submit" class="btn btn-secondary btn-sm" style="width:100%;">Save Direction &amp; Settings</button>
           </form>
         </div>
@@ -185,6 +240,63 @@
             </label>
             <button type="submit" class="btn btn-secondary btn-sm" style="width:100%;">Unlock &amp; Revise Chapter</button>
           </form>
+
+          {% if last_revision and last_revision.changed %}
+            <div style="margin-top:12px;padding:10px;border-radius:10px;border:1px solid var(--hairline);background:var(--paper-deep);font-size:0.78rem;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;">
+                <strong>Latest: Ch {{ last_revision.chapter_number }} · v{{ last_revision.previous_version }} → v{{ last_revision.version_number }}</strong>
+                <span class="badge badge-primary" style="font-size:0.68rem;">
+                  {% if last_revision.previous_score %}{{ last_revision.previous_score }}{% else %}-{% endif %} → {% if last_revision.score %}{{ last_revision.score }}{% else %}-{% endif %}/10
+                </span>
+              </div>
+              <div style="color:var(--ink-soft);margin-bottom:8px;">
+                {{ last_revision.previous_word_count }} → {{ last_revision.word_count }} words · {{ last_revision.blockers }} blocker(s)
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <a href="{% url 'taletomo:compare_drafts' project.id last_revision.previous_draft_id last_revision.new_draft_id %}" class="btn btn-secondary btn-sm" style="font-size:0.72rem;padding:3px 9px;">View Diff</a>
+                <form method="post" action="{% url 'taletomo:project_autorun_restore_draft' project.id %}" style="margin:0;" onsubmit="return confirm('Roll back Ch {{ last_revision.chapter_number }} to v{{ last_revision.previous_version }}? Current draft remains in Versions.');">
+                  {% csrf_token %}
+                  <input type="hidden" name="chapter_number" value="{{ last_revision.chapter_number }}">
+                  <input type="hidden" name="draft_id" value="{{ last_revision.previous_draft_id }}">
+                  <button type="submit" class="btn btn-quiet btn-sm" style="font-size:0.72rem;padding:3px 9px;color:var(--danger);">Rollback to v{{ last_revision.previous_version }}</button>
+                </form>
+              </div>
+              {% if last_revision.ripple %}
+                <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--hairline-soft);">
+                  <strong style="display:block;font-size:0.72rem;margin-bottom:4px;color:var(--warning);">Impact Ripple ({{ last_revision.ripple|length }} downstream ch.)</strong>
+                  <div style="display:flex;flex-direction:column;gap:4px;max-height:140px;overflow-y:auto;">
+                    {% for r in last_revision.ripple %}
+                      <a href="{% url 'taletomo:chapter_edit' project.id r.chapter_id %}" style="display:block;padding:4px 6px;border-radius:6px;background:var(--paper-raised);text-decoration:none;color:var(--ink);font-size:0.72rem;">
+                        <strong>Ch {{ r.chapter_number }}</strong> · {{ r.matched_entities|join:", " }}
+                      </a>
+                    {% endfor %}
+                  </div>
+                </div>
+              {% endif %}
+            </div>
+          {% endif %}
+
+          {% if recent_versioned_chapters %}
+            <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--hairline-soft);">
+              <div style="font-size:0.7rem;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--ink-faint);margin-bottom:6px;">Recent Versioned Chapters</div>
+              <div style="display:flex;flex-direction:column;gap:6px;max-height:180px;overflow-y:auto;">
+                {% for vc in recent_versioned_chapters %}
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;padding:6px 8px;border-radius:8px;background:var(--paper-deep);font-size:0.74rem;">
+                    <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><strong>Ch {{ vc.chapter_number }}</strong> v{{ vc.active_version }} <span style="color:var(--ink-faint);">({{ vc.active_words }}w)</span></span>
+                    <span style="display:flex;gap:4px;flex-shrink:0;">
+                      <a href="{% url 'taletomo:compare_drafts' project.id vc.previous_id vc.active_id %}" class="btn btn-quiet btn-sm" style="padding:2px 6px;font-size:0.68rem;">Diff</a>
+                      <form method="post" action="{% url 'taletomo:project_autorun_restore_draft' project.id %}" style="margin:0;" onsubmit="return confirm('Switch Ch {{ vc.chapter_number }} back to v{{ vc.previous_version }}?');">
+                        {% csrf_token %}
+                        <input type="hidden" name="chapter_number" value="{{ vc.chapter_number }}">
+                        <input type="hidden" name="draft_id" value="{{ vc.previous_id }}">
+                        <button type="submit" class="btn btn-quiet btn-sm" style="padding:2px 6px;font-size:0.68rem;color:var(--danger);">v{{ vc.previous_version }}</button>
+                      </form>
+                    </span>
+                  </div>
+                {% endfor %}
+              </div>
+            </div>
+          {% endif %}
         </div>
 
         <div class="studio-tab-pane" data-pane="links">
@@ -192,6 +304,8 @@
             <a href="{% url 'taletomo:project_read' project.id %}" class="btn btn-secondary btn-sm">Read Novel</a>
             <a href="{% url 'taletomo:project_outline' project.id %}" class="btn btn-secondary btn-sm">Outline &amp; Chapter Plans</a>
             <a href="{% url 'taletomo:project_versions' project.id %}" class="btn btn-secondary btn-sm">Versions &amp; Diff Compare</a>
+            <a href="{% url 'taletomo:project_health' project.id %}" class="btn btn-secondary btn-sm">Chapter Health Check</a>
+            <a href="{% url 'taletomo:project_memory' project.id %}" class="btn btn-secondary btn-sm">Story Memory &amp; Arc Summaries</a>
             <a href="{% url 'taletomo:project_bible' project.id %}" class="btn btn-secondary btn-sm">Tomo’s Memory (Bible)</a>
             <a href="{% url 'taletomo:project_characters' project.id %}" class="btn btn-secondary btn-sm">Characters &amp; Voice</a>
             <a href="{% url 'taletomo:project_export' project.id %}" class="btn btn-secondary btn-sm">Export &amp; Backup</a>
@@ -207,6 +321,14 @@
     const panel = document.getElementById('autorun-studio');
     if (!panel) return;
     const statusUrl = panel.dataset.statusUrl;
+    const streamUrl = panel.dataset.streamUrl;
+    const exportUrl = panel.dataset.exportUrl;
+    const searchInput = document.getElementById('autorun-search-input');
+    const streamPill = document.getElementById('autorun-stream-pill');
+    const exportMd = document.getElementById('autorun-export-md');
+    const exportJson = document.getElementById('autorun-export-json');
+    const loadMoreWrap = document.getElementById('autorun-load-more-wrap');
+    const loadMoreBtn = document.getElementById('autorun-load-more-btn');
     const badge = document.getElementById('autorun-badge');
     const badgeText = document.getElementById('autorun-badge-text');
     const progressText = document.getElementById('autorun-progress-text');
@@ -232,10 +354,15 @@
 
     let activeRoleFilter = 'all';
     let activeChapterFilter = 'all';
+    let activeQuery = '';
+    let currentOffset = 0;
     let latestEntries = [];
+    let activeEventSource = null;
+    let pollTimer = null;
+    let searchTimer = null;
 
     function escapeHtml(str) {
-      return String(str || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+      return String(str ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
 
     function syncChapterOptions(chapters) {
@@ -255,9 +382,17 @@
     function updateTelemetry(telemetry) {
       if (!telemetry) return;
       const tot = document.getElementById('ledger-total-tokens');
-      const avg = document.getElementById('ledger-avg-tokens');
+      const costEl = document.getElementById('ledger-total-cost');
+      const roleBox = document.getElementById('ledger-role-breakdown');
       if (tot && telemetry.total_tokens !== undefined) tot.textContent = Number(telemetry.total_tokens).toLocaleString();
-      if (avg && telemetry.avg_tokens !== undefined) avg.textContent = Number(telemetry.avg_tokens).toLocaleString();
+      if (costEl && telemetry.total_cost_usd !== undefined) costEl.textContent = '$' + Number(telemetry.total_cost_usd).toFixed(4);
+      if (roleBox && Array.isArray(telemetry.by_role)) {
+        roleBox.innerHTML = telemetry.by_role.map(r =>
+          '<div style="display:flex;justify-content:space-between;font-size:0.74rem;color:var(--ink-soft);padding:3px 6px;border-radius:6px;background:var(--paper-deep);">' +
+          '<span style="font-weight:600;color:var(--ink);text-transform:capitalize;">' + escapeHtml(r.role) + ' (' + escapeHtml(r.calls) + ')</span>' +
+          '<span>' + Number(r.tokens).toLocaleString() + ' tok · $' + Number(r.cost_usd || 0).toFixed(4) + '</span></div>'
+        ).join('');
+      }
 
       const svg = document.getElementById('autorun-sparkline');
       const latest = document.getElementById('autorun-sparkline-latest');
@@ -326,29 +461,142 @@
       applyFilterToDom(latestEntries);
     }
 
-    function filteredStatusUrl() {
+    function filterParams(includeOffset) {
       const params = new URLSearchParams();
       if (activeChapterFilter !== 'all') params.set('chapter', activeChapterFilter);
       if (activeRoleFilter !== 'all') params.set('role', activeRoleFilter);
-      const q = params.toString();
+      if (activeQuery) params.set('q', activeQuery);
+      if (includeOffset && currentOffset > 0) params.set('offset', String(currentOffset));
+      return params;
+    }
+
+    function syncExportLinks() {
+      const baseMd = filterParams(false);
+      baseMd.set('format', 'md');
+      if (exportMd && exportUrl) exportMd.href = exportUrl + '?' + baseMd.toString();
+      const baseJs = filterParams(false);
+      baseJs.set('format', 'json');
+      if (exportJson && exportUrl) exportJson.href = exportUrl + '?' + baseJs.toString();
+    }
+
+    function updateLoadMore(hasMore, totalMatching) {
+      if (!loadMoreWrap || !loadMoreBtn) return;
+      if (hasMore) {
+        loadMoreWrap.style.display = 'block';
+        const remaining = Math.max(0, Number(totalMatching || 0) - latestEntries.length);
+        loadMoreBtn.textContent = 'Load older thoughts (' + remaining + ' more)';
+      } else {
+        loadMoreWrap.style.display = 'none';
+      }
+    }
+
+    function filteredStatusUrl(includeOffset) {
+      const q = filterParams(Boolean(includeOffset)).toString();
       return q ? (statusUrl + '?' + q) : statusUrl;
     }
 
-    async function fetchFiltered() {
+    function applyStatusPayload(data, prependOlder) {
+      if (!data) return;
+      const status = data.status || 'idle';
+      if (badge) badge.className = 'autorun-pill is-' + status;
+      if (badgeText) badgeText.textContent = status.toUpperCase();
+      if (progressText && data.approved_count !== undefined) progressText.textContent = data.approved_count + ' / ' + data.target_chapter;
+      if (strip) strip.className = 'autorun-strip is-' + status;
+      if (data.story_ledger) updateLedger(data.story_ledger, data.open_findings);
+      if (data.telemetry) updateTelemetry(data.telemetry);
+
+      const fb = data.last_feedback || {};
+      if (liveLine) {
+        if (data.error) {
+          liveLine.classList.add('is-error');
+          liveLine.innerHTML = '<div><strong>Attention:</strong> ' + escapeHtml(data.error) + '</div>';
+        } else if (fb.chapter_number) {
+          liveLine.classList.remove('is-error');
+          let html = '<div><strong>Chapter ' + escapeHtml(fb.chapter_number) + '</strong>' +
+            ' · Stage: <strong>' + escapeHtml(fb.stage || 'idle') + '</strong>';
+          if (fb.score) html += ' · Reader score: <strong>' + escapeHtml(fb.score) + '/10</strong>';
+          if (fb.word_count) html += ' · ' + escapeHtml(fb.word_count) + ' words';
+          if (fb.revisions !== undefined && fb.revisions !== null) html += ' · Revisions: ' + escapeHtml(fb.revisions);
+          if (fb.blockers !== undefined && fb.blockers !== null) html += ' · Blockers: ' + escapeHtml(fb.blockers);
+          html += '</div>';
+          if (fb.next_chapter_note) html += '<div><strong>Next-chapter note:</strong> ' + escapeHtml(fb.next_chapter_note) + '</div>';
+          liveLine.innerHTML = html;
+        }
+      }
+
+      if (Array.isArray(data.log)) {
+        if (prependOlder) {
+          const prevHeight = consoleBox ? consoleBox.scrollHeight : 0;
+          const seen = new Set(latestEntries.map(e => e.id));
+          const older = data.log.filter(e => !seen.has(e.id));
+          latestEntries = older.concat(latestEntries);
+          if (data.chapters) syncChapterOptions(data.chapters);
+          applyFilterToDom(latestEntries);
+          if (consoleBox) consoleBox.scrollTop = consoleBox.scrollHeight - prevHeight;
+        } else {
+          renderLog(data.log, data.chapters);
+        }
+      }
+      currentOffset = Number(data.next_offset || latestEntries.length);
+      updateLoadMore(Boolean(data.has_more), data.total_matching);
+      return status;
+    }
+
+    async function fetchFiltered(prependOlder) {
+      syncExportLinks();
       try {
-        const res = await fetch(filteredStatusUrl(), { credentials: 'same-origin' });
+        const res = await fetch(filteredStatusUrl(Boolean(prependOlder)), { credentials: 'same-origin' });
         if (!res.ok) return;
         const data = await res.json();
-        if (data.log) renderLog(data.log, data.chapters);
-        if (data.story_ledger) updateLedger(data.story_ledger, data.open_findings);
-        if (data.telemetry) updateTelemetry(data.telemetry);
+        applyStatusPayload(data, Boolean(prependOlder));
       } catch (e) {}
+    }
+
+    function stopStream() {
+      if (activeEventSource) {
+        activeEventSource.close();
+        activeEventSource = null;
+      }
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    }
+
+    function startLiveUpdates() {
+      stopStream();
+      if (!window.EventSource || !streamUrl) {
+        if (streamPill) streamPill.textContent = 'Polling';
+        pollTimer = setTimeout(poll, 2500);
+        return;
+      }
+      const url = streamUrl + (filterParams(false).toString() ? ('?' + filterParams(false).toString()) : '');
+      const es = new EventSource(url, { withCredentials: true });
+      activeEventSource = es;
+      if (streamPill) streamPill.textContent = 'Live SSE';
+      es.addEventListener('update', function(ev) {
+        try {
+          const data = JSON.parse(ev.data);
+          const status = applyStatusPayload(data, false);
+          if (status !== 'running') {
+            stopStream();
+            if (streamPill) streamPill.textContent = 'Ready';
+          }
+        } catch (e) {}
+      });
+      es.onerror = function() {
+        stopStream();
+        if (streamPill) streamPill.textContent = 'Polling';
+        pollTimer = setTimeout(poll, 2500);
+      };
     }
 
     if (chapterSelect) {
       chapterSelect.addEventListener('change', function() {
         activeChapterFilter = chapterSelect.value || 'all';
-        fetchFiltered();
+        currentOffset = 0;
+        fetchFiltered(false);
+        if ((badgeText && badgeText.textContent.trim().toLowerCase() === 'running')) startLiveUpdates();
       });
     }
 
@@ -357,13 +605,32 @@
         const btn = ev.target.closest('.autorun-filter-chip');
         if (!btn) return;
         activeRoleFilter = btn.dataset.role || 'all';
+        currentOffset = 0;
         filterBar.querySelectorAll('.autorun-filter-chip').forEach(b => b.classList.toggle('active', b === btn));
-        fetchFiltered();
+        fetchFiltered(false);
+        if ((badgeText && badgeText.textContent.trim().toLowerCase() === 'running')) startLiveUpdates();
+      });
+    }
+
+    if (searchInput) {
+      searchInput.addEventListener('input', function() {
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(function() {
+          activeQuery = (searchInput.value || '').trim();
+          currentOffset = 0;
+          fetchFiltered(false);
+        }, 250);
+      });
+    }
+
+    if (loadMoreBtn) {
+      loadMoreBtn.addEventListener('click', function() {
+        fetchFiltered(true);
       });
     }
 
     // Hydrate chapter dropdown and latestEntries immediately on load
-    fetchFiltered();
+    fetchFiltered(false);
 
     if (consoleBox) consoleBox.scrollTop = consoleBox.scrollHeight;
 
@@ -401,42 +668,20 @@
 
     async function poll() {
       try {
-        const res = await fetch(filteredStatusUrl(), { credentials: 'same-origin' });
+        const res = await fetch(filteredStatusUrl(false), { credentials: 'same-origin' });
         if (!res.ok) return;
         const data = await res.json();
-        const status = data.status || 'idle';
-        badge.className = 'autorun-pill is-' + status;
-        if (badgeText) badgeText.textContent = status.toUpperCase();
-        if (progressText) progressText.textContent = data.approved_count + ' / ' + data.target_chapter;
-        if (strip) strip.className = 'autorun-strip is-' + status;
-        if (data.story_ledger) updateLedger(data.story_ledger, data.open_findings);
-        if (data.telemetry) updateTelemetry(data.telemetry);
-
-        const fb = data.last_feedback || {};
-        if (data.error) {
-          liveLine.classList.add('is-error');
-          liveLine.innerHTML = '<div><strong>Attention:</strong> ' + escapeHtml(data.error) + '</div>';
-        } else if (fb.chapter_number) {
-          liveLine.classList.remove('is-error');
-          let html = '<div><strong>Chapter ' + escapeHtml(fb.chapter_number) + '</strong>' +
-            ' · Stage: <strong>' + escapeHtml(fb.stage || 'idle') + '</strong>';
-          if (fb.score) html += ' · Reader score: <strong>' + escapeHtml(fb.score) + '/10</strong>';
-          if (fb.word_count) html += ' · ' + escapeHtml(fb.word_count) + ' words';
-          if (fb.revisions !== undefined) html += ' · Revisions: ' + escapeHtml(fb.revisions);
-          if (fb.blockers !== undefined) html += ' · Blockers: ' + escapeHtml(fb.blockers);
-          html += '</div>';
-          if (fb.next_chapter_note) html += '<div><strong>Next-chapter note:</strong> ' + escapeHtml(fb.next_chapter_note) + '</div>';
-          liveLine.innerHTML = html;
-        }
-        if (data.log) renderLog(data.log, data.chapters);
+        const status = applyStatusPayload(data, false);
         if (status === 'running') {
-          setTimeout(poll, 2500);
+          pollTimer = setTimeout(poll, 2500);
+        } else if (streamPill) {
+          streamPill.textContent = 'Ready';
         }
       } catch (e) {}
     }
 
     if (panel.dataset.status === 'running') {
-      setTimeout(poll, 2500);
+      startLiveUpdates();
     }
   })();
 </script>

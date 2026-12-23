@@ -83,7 +83,7 @@
           <div class="sidebar-group">
             <div class="sidebar-group-label">Story</div>
             <a class="sidebar-link{% if request.resolver_match.url_name == 'project_outline' or request.resolver_match.url_name == 'chapter_plan' or request.resolver_match.url_name == 'chapter_edit' %} is-current{% endif %}" href="{% url 'taletomo:project_outline' project.id %}">Outline</a>
-            <a class="sidebar-link{% if request.resolver_match.url_name == 'project_bible' %} is-current{% endif %}" href="{% url 'taletomo:project_bible' project.id %}">Bible</a>
+            <a class="sidebar-link{% if request.resolver_match.url_name == 'project_bible' or request.resolver_match.url_name == 'project_memory' %} is-current{% endif %}" href="{% url 'taletomo:project_bible' project.id %}">Bible</a>
             <a class="sidebar-link{% if request.resolver_match.url_name == 'project_characters' or request.resolver_match.url_name == 'project_character_edit' %} is-current{% endif %}" href="{% url 'taletomo:project_characters' project.id %}">Characters</a>
             <a class="sidebar-link{% if request.resolver_match.url_name == 'project_threads' or request.resolver_match.url_name == 'project_threads_matrix' %} is-current{% endif %}" href="{% url 'taletomo:project_threads' project.id %}">Plot Threads</a>
           </div>
