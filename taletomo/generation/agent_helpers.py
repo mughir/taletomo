@@ -46,6 +46,14 @@ def _extract_json_object(raw: str) -> Dict[str, Any]:
             return {}
 
 
+_STALE_WORD_REQ_RE = re.compile(r"\b(?:around|target)\s+\d{3,5}\s+words\b", re.IGNORECASE)
+
+
+def strip_stale_word_requirements(reqs: List[Any]) -> List[str]:
+    """Removes outdated 'around/target NNN words' free-text lines so contracts stay consistent."""
+    return [r for r in (reqs or []) if not _STALE_WORD_REQ_RE.search(str(r))]
+
+
 def compute_word_count_directive(actual_words: int, target_words: int, tolerance_pct: int = 15) -> str:
     """Returns a concrete trim/expand instruction when draft length drifts outside tolerance."""
     if not target_words or target_words <= 0:

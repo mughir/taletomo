@@ -15,7 +15,11 @@ from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST
 
 from taletomo.consistency.models import FindingSeverity, FindingStatus
-from taletomo.generation.agent_helpers import detect_repeated_phrases, is_generic_chapter_title
+from taletomo.generation.agent_helpers import (
+    detect_repeated_phrases,
+    is_generic_chapter_title,
+    strip_stale_word_requirements,
+)
 from taletomo.generation.models import DraftArtifact
 from taletomo.generation.studio_agents import AutonomousNovelRunner
 from taletomo.planning.models import AgentLog, ArcSummary, Chapter, Project
@@ -392,12 +396,14 @@ def project_settings(request, project_id):
         updated_plans = 0
         if request.POST.get("apply_to_uncommitted") == "1":
             from taletomo.planning.models import ChapterPlan
-            updated_plans = ChapterPlan.objects.filter(chapter__project=project).exclude(
+            for pl in ChapterPlan.objects.filter(chapter__project=project).exclude(
                 chapter__status__in=[Chapter.Status.APPROVED, Chapter.Status.LOCKED]
-            ).update(
-                target_words=project.target_words_per_chapter,
-                tolerance_percent=project.tolerance_percent,
-            )
+            ):
+                pl.target_words = project.target_words_per_chapter
+                pl.tolerance_percent = project.tolerance_percent
+                pl.continuity_requirements = strip_stale_word_requirements(pl.continuity_requirements)
+                pl.save(update_fields=["target_words", "tolerance_percent", "continuity_requirements", "updated_at"])
+                updated_plans += 1
         note = f" Updated {updated_plans} uncommitted chapter plan(s)." if updated_plans else ""
         messages.success(request, f"Novel settings saved ({project.target_words_per_chapter} words/ch, ±{project.tolerance_percent}%).{note}")
         return redirect("taletomo:project_overview", project_id=project.id)
@@ -697,9 +703,13 @@ def project_autorun_settings(request, project_id):
             pass
     if request.POST.get("apply_words_to_uncommitted") == "1":
         from taletomo.planning.models import ChapterPlan
-        ChapterPlan.objects.filter(chapter__project=project).exclude(
+        for pl in ChapterPlan.objects.filter(chapter__project=project).exclude(
             chapter__status__in=[Chapter.Status.APPROVED, Chapter.Status.LOCKED]
-        ).update(target_words=project.target_words_per_chapter, tolerance_percent=project.tolerance_percent)
+        ):
+            pl.target_words = project.target_words_per_chapter
+            pl.tolerance_percent = project.tolerance_percent
+            pl.continuity_requirements = strip_stale_word_requirements(pl.continuity_requirements)
+            pl.save(update_fields=["target_words", "tolerance_percent", "continuity_requirements", "updated_at"])
 
     # Save optional 1–3 Reader Panel personas
     has_persona_fields = any(f"persona_{i}_name" in request.POST for i in (1, 2, 3))

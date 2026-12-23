@@ -54,6 +54,7 @@ from taletomo.generation.agent_helpers import (
     format_quality_rubric_block,
     is_generic_chapter_title,
     record_agent_usage,
+    strip_stale_word_requirements,
 )
 from taletomo.generation.models import DraftArtifact, DraftStatus, GenerationJob, JobStatus
 from taletomo.generation.pipeline import GenerationPipeline
@@ -506,10 +507,7 @@ class ManagerAgent:
                 for pl in ChapterPlan.objects.filter(chapter__project=project):
                     pl.target_words = project.target_words_per_chapter
                     pl.tolerance_percent = project.tolerance_percent
-                    pl.continuity_requirements = [
-                        r for r in (pl.continuity_requirements or [])
-                        if not re.search(r"\b(?:around|target)\s+\d{3,5}\s+words\b", str(r), re.IGNORECASE)
-                    ]
+                    pl.continuity_requirements = strip_stale_word_requirements(pl.continuity_requirements)
                     pl.save(update_fields=["target_words", "tolerance_percent", "continuity_requirements", "updated_at"])
                     updated_plans += 1
                 changed.append(f"updated {updated_plans} chapter plan(s)")
@@ -597,10 +595,7 @@ class ManagerAgent:
                         ):
                             pl.target_words = new_tw
                             pl.tolerance_percent = project.tolerance_percent
-                            pl.continuity_requirements = [
-                                r for r in (pl.continuity_requirements or [])
-                                if not re.search(r"\b(?:around|target)\s+\d{3,5}\s+words\b", str(r), re.IGNORECASE)
-                            ]
+                            pl.continuity_requirements = strip_stale_word_requirements(pl.continuity_requirements)
                             pl.save(update_fields=["target_words", "tolerance_percent", "continuity_requirements", "updated_at"])
                     if unlocked_cnt > 0:
                         action_taken = "queued_for_active_runner"
@@ -2898,7 +2893,8 @@ class AutonomousNovelRunner:
                 plan, _ = ChapterPlan.objects.get_or_create(chapter=ch, defaults={"target_words": target_words})
                 plan.target_words = target_words
                 plan.tolerance_percent = project.tolerance_percent
-                plan.save(update_fields=["target_words", "tolerance_percent", "updated_at"])
+                plan.continuity_requirements = strip_stale_word_requirements(plan.continuity_requirements)
+                plan.save(update_fields=["target_words", "tolerance_percent", "continuity_requirements", "updated_at"])
 
         revised_count = 0
         for ch in chs:
