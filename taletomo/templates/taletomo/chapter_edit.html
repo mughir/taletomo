@@ -664,5 +664,21 @@ document.addEventListener("DOMContentLoaded", function() {
     });
   }
 });
+
+// Keyboard shortcuts: Ctrl+S / Cmd+S saves prose, Escape closes Co-Pilot drawer
+document.addEventListener("keydown", function(e) {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+    const form = document.getElementById("manuscript-editor");
+    if (form) {
+      e.preventDefault();
+      form.submit();
+    }
+  } else if (e.key === "Escape") {
+    const preview = document.getElementById("copilot-preview");
+    if (preview) preview.style.display = "none";
+    const drawer = document.getElementById("copilot-container");
+    if (drawer && drawer.open) drawer.open = false;
+  }
+});
 </script>
 {% endblock %}

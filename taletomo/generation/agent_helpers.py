@@ -1,0 +1,237 @@
+"""Pure deterministic helpers and Pydantic schemas for the multi-agent studio."""
+
+import difflib
+import json
+import re
+from typing import Any, Dict, List, Optional
+
+from pydantic import BaseModel, Field, ValidationError
+
+from taletomo.providers.adapters import BaseProviderAdapter
+
+
+_COMMON_ENTITY_SUFFIXES = re.compile(
+    r"\b(corp|corporation|inc|incorporated|ltd|limited|llc|co|company|group|holdings|house|clan|sect|order|guild|city|district|province|empire|kingdom)\b",
+    re.IGNORECASE,
+)
+
+_STOPWORDS = frozenset({
+    "the", "and", "that", "with", "from", "into", "over", "under", "about", "after",
+    "before", "their", "there", "which", "would", "could", "should", "have", "been",
+    "were", "they", "them", "this", "what", "when", "where", "your", "some", "than",
+    "then", "just", "only", "very", "like", "more", "most", "also", "back", "down",
+})
+
+
+def _extract_json_object(raw: str) -> Dict[str, Any]:
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", text, re.DOTALL)
+        if not match:
+            return {}
+        try:
+            parsed = json.loads(match.group(0))
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+
+
+def compute_word_count_directive(actual_words: int, target_words: int, tolerance_pct: int = 15) -> str:
+    """Returns a concrete trim/expand instruction when draft length drifts outside tolerance."""
+    if not target_words or target_words <= 0:
+        return ""
+    min_w = int(target_words * (100 - tolerance_pct) / 100)
+    max_w = int(target_words * (100 + tolerance_pct) / 100)
+    if actual_words > max_w:
+        diff = actual_words - target_words
+        return f"Draft is {actual_words} words (target ~{target_words}). Trim roughly {diff} words by tightening filler while keeping every key beat."
+    if actual_words < min_w:
+        diff = target_words - actual_words
+        return f"Draft is {actual_words} words (target ~{target_words}). Expand roughly {diff} words with grounded sensory detail and sharper subtext."
+    return ""
+
+
+def is_generic_chapter_title(title: str) -> bool:
+    cleaned = (title or "").strip()
+    if not cleaned:
+        return True
+    return bool(re.match(r"^(?:chapter|ch\.?)\s*\d+$", cleaned, re.IGNORECASE))
+
+
+def audit_voice_and_pov_drift(prose: str, pov: str = "", tense: str = "") -> List[str]:
+    """Deterministic POV, tense, and dialogue-balance checker (zero LLM cost)."""
+    warnings: List[str] = []
+    if not prose or len(prose.split()) < 80:
+        return warnings
+
+    # Strip quoted dialogue so we only inspect narration for POV/tense slips
+    narration = re.sub(r'["“][^"”]*["”]', " ", prose)
+    narration = re.sub(r"(?<!\w)'[^'\n]{2,}'(?!\w)", " ", narration)
+    narr_words = re.findall(r"[a-zA-Z']+", narration.lower())
+    if not narr_words:
+        return warnings
+
+    pov_l = (pov or "").lower()
+    if "third" in pov_l:
+        first_person = sum(1 for w in narr_words if w in ("i", "me", "my", "mine", "myself"))
+        if first_person >= 4:
+            warnings.append(f"Possible POV slip: {first_person} first-person pronoun(s) in third-person narration.")
+    elif "first" in pov_l:
+        first_person = sum(1 for w in narr_words if w in ("i", "me", "my", "mine", "myself"))
+        if first_person == 0 and len(narr_words) >= 120:
+            warnings.append("Possible POV slip: zero first-person pronouns in first-person narration.")
+
+    tense_l = (tense or "").lower()
+    if "past" in tense_l:
+        present_markers = sum(1 for w in narr_words if w in ("walks", "runs", "says", "stares", "looks", "holds", "turns"))
+        past_markers = sum(1 for w in narr_words if w in ("walked", "ran", "said", "stared", "looked", "held", "turned"))
+        if present_markers >= 5 and present_markers > past_markers:
+            warnings.append("Possible tense drift: present-tense verbs outnumber past-tense verbs in narration.")
+
+    quoted_chars = sum(len(m.group(0)) for m in re.finditer(r'["“][^"”]*["”]', prose))
+    dialogue_ratio = quoted_chars / max(1, len(prose))
+    if dialogue_ratio > 0.78:
+        warnings.append(f"High dialogue ratio ({int(dialogue_ratio * 100)}%); add grounding beats/setting.")
+    elif dialogue_ratio < 0.05 and len(prose.split()) >= 500:
+        warnings.append(f"Very low dialogue ratio ({int(dialogue_ratio * 100)}%); consider live character exchanges.")
+    return warnings
+
+
+def detect_repeated_phrases(
+    prose: str,
+    recent_texts: List[str],
+    min_ngram: int = 4,
+    max_results: int = 6,
+) -> List[str]:
+    """Fast deterministic cross-chapter phrase repetition detector (zero LLM cost)."""
+    def _ngrams(text: str) -> Dict[str, int]:
+        words = re.findall(r"[a-z]{2,}", (text or "").lower())
+        counts: Dict[str, int] = {}
+        for i in range(len(words) - min_ngram + 1):
+            gram = words[i : i + min_ngram]
+            content_words = sum(1 for w in gram if w not in _STOPWORDS)
+            if content_words < 2:
+                continue
+            key = " ".join(gram)
+            counts[key] = counts.get(key, 0) + 1
+        return counts
+
+    current_counts = _ngrams(prose)
+    if not current_counts:
+        return []
+
+    recent_grams = set()
+    for txt in recent_texts:
+        recent_grams.update(_ngrams(txt).keys())
+
+    flagged: List[tuple[int, str]] = []
+    for gram, cnt in current_counts.items():
+        if gram in recent_grams or cnt >= 3:
+            score = cnt + (2 if gram in recent_grams else 0)
+            flagged.append((score, gram))
+
+    flagged.sort(key=lambda item: (-item[0], item[1]))
+    return [g for _, g in flagged[:max_results]]
+
+
+def _normalize_entity_name(name: str) -> str:
+    """Normalizes entity names for alias/suffix-aware deduplication across all genres."""
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", (name or "").lower())
+    cleaned = _COMMON_ENTITY_SUFFIXES.sub(" ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _is_duplicate_entity(candidate: str, existing_names: List[str], threshold: float = 0.84) -> bool:
+    """Returns True if candidate matches an existing name/alias by exact, normalized, or fuzzy match."""
+    cand_raw = (candidate or "").strip().lower()
+    if not cand_raw:
+        return True
+    cand_norm = _normalize_entity_name(candidate)
+    for ex in existing_names:
+        ex_raw = (ex or "").strip().lower()
+        if not ex_raw:
+            continue
+        if cand_raw == ex_raw:
+            return True
+        ex_norm = _normalize_entity_name(ex)
+        if cand_norm and ex_norm and cand_norm == ex_norm:
+            return True
+        if cand_norm and ex_norm and len(cand_norm) >= 4 and len(ex_norm) >= 4:
+            if difflib.SequenceMatcher(None, cand_norm, ex_norm).ratio() >= threshold:
+                return True
+    return False
+
+
+class _ScenePlanSchema(BaseModel):
+    scene_order: int = 1
+    objective: str = ""
+    conflict: str = ""
+    estimated_words: int = 400
+
+
+class _ArchitectPlanSchema(BaseModel):
+    title: str = ""
+    objectives: List[str] = Field(default_factory=list)
+    required_beats: List[str] = Field(default_factory=list)
+    prohibited_outcomes: List[str] = Field(default_factory=list)
+    scenes: List[_ScenePlanSchema] = Field(default_factory=list)
+
+
+class _LedgerSchema(BaseModel):
+    date: str = ""
+    current_arc: str = ""
+    resources: str = ""
+    stakes: str = ""
+    position: str = ""
+    holdings: List[str] = Field(default_factory=list)
+    summary_note: str = ""
+
+
+class _WorldStewardSchema(BaseModel):
+    ledger: _LedgerSchema = Field(default_factory=_LedgerSchema)
+    new_characters: List[Dict[str, Any]] = Field(default_factory=list)
+    new_factions: List[Dict[str, Any]] = Field(default_factory=list)
+    new_locations: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+def _generate_validated_json(
+    adapter: BaseProviderAdapter,
+    prompt: str,
+    system_prompt: str,
+    schema_cls,
+    model: Optional[str] = None,
+    max_tokens: int = 1600,
+    temperature: float = 0.2,
+    retries: int = 1,
+):
+    """Calls provider expecting JSON matching schema_cls; retries once with error feedback if invalid."""
+    last_err = ""
+    for attempt in range(retries + 1):
+        current_prompt = (
+            prompt
+            if attempt == 0
+            else f"{prompt}\n\nPREVIOUS OUTPUT FAILED VALIDATION ({last_err}). Return ONLY valid JSON matching the schema."
+        )
+        resp = adapter.generate_text(
+            prompt=current_prompt,
+            system_prompt=system_prompt,
+            model=model,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            response_format={"type": "json_object"},
+        )
+        raw = _extract_json_object(resp.content)
+        if not raw:
+            last_err = "empty or unparseable JSON object"
+            continue
+        try:
+            return schema_cls.model_validate(raw), raw
+        except ValidationError as exc:
+            last_err = str(exc.errors()[:2])
+    raise ValueError(f"Agent failed schema validation after {retries + 1} attempts: {last_err}")

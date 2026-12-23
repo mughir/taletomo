@@ -366,6 +366,14 @@
     if (consoleBox) consoleBox.scrollTop = consoleBox.scrollHeight;
 
     if (steerForm) {
+      if (steerInput) {
+        steerInput.addEventListener('keydown', function(ev) {
+          if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+            ev.preventDefault();
+            steerForm.requestSubmit();
+          }
+        });
+      }
       steerForm.addEventListener('submit', async function(ev) {
         ev.preventDefault();
         const msg = (steerInput.value || '').trim();

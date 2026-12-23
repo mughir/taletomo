@@ -662,10 +662,19 @@
         if (this.activeJobId) {
           this.pollJob();
         }
-        // Save reading bookmark on chapter open
+        // Save / restore reading bookmark on chapter open
         this._bookmarkUrl = "{% url 'taletomo:chapter_read_bookmark' project.id chapter.id %}";
         this._bookmarkCsrf = "{{ csrf_token }}";
-        this._saveBookmark(0);
+        const savedCh = {{ project.last_read_chapter_number|default:0 }};
+        const savedPct = {{ project.last_read_scroll_pct|default:0 }};
+        if (savedCh === {{ chapter.chapter_number }} && savedPct > 5) {
+          setTimeout(() => {
+            const docH = document.documentElement.scrollHeight - document.documentElement.clientHeight;
+            if (docH > 0) window.scrollTo({ top: Math.round((savedPct / 100) * docH), behavior: 'smooth' });
+          }, 120);
+        } else {
+          this._saveBookmark(0);
+        }
       },
       beforeUnmount() {
         window.removeEventListener('scroll', this.updateProgress);
@@ -752,6 +761,11 @@
           this.isFullscreen = !!document.fullscreenElement;
         },
         handleKeydown(e) {
+          if (e.key === 'Escape') {
+            this.showToc = false;
+            this.showSettings = false;
+            return;
+          }
           const activeTag = document.activeElement ? document.activeElement.tagName.toLowerCase() : '';
           if (activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select' || (document.activeElement && document.activeElement.isContentEditable)) {
             return;
