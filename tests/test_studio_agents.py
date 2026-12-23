@@ -1102,3 +1102,131 @@ def test_health_dashboard_and_export_presets():
     c_other.force_login(other)
     assert c_other.get(reverse("taletomo:project_health", args=[project.id])).status_code == 404
     assert c_other.post(reverse("taletomo:project_export_presets", args=[project.id]), {"action": "save", "name": "x"}).status_code == 404
+
+
+def test_research_tools_wikipedia_ddg_and_safety():
+    import httpx
+    from taletomo.generation.research_tools import format_sources_for_log, run_reference_search
+
+    def handler(request):
+        if "wikipedia.org" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "query": {
+                        "search": [
+                            {
+                                "title": "Maritime law",
+                                "snippet": "<span class='searchmatch'>Maritime</span> law governs shipping contracts.",
+                            }
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "Heading": "Admiralty court",
+                "AbstractText": "Courts exercising jurisdiction over maritime disputes.",
+                "AbstractURL": "https://example.org/admiralty",
+                "RelatedTopics": [{"Text": "Unsafe link", "FirstURL": "http://insecure.example/x"}],
+            },
+        )
+
+    sources = run_reference_search(["maritime law"], max_total=5, transport=httpx.MockTransport(handler))
+    assert len(sources) == 2
+    assert sources[0]["provider"] == "wikipedia"
+    assert sources[0]["url"] == "https://en.wikipedia.org/wiki/Maritime_law"
+    assert "<span" not in sources[0]["snippet"]
+    assert sources[1]["provider"] == "duckduckgo"
+    assert sources[1]["url"] == "https://example.org/admiralty"
+    log_txt = format_sources_for_log(sources)
+    assert "https://en.wikipedia.org/wiki/Maritime_law" in log_txt
+
+
+@pytest.mark.django_db
+def test_researcher_uses_local_canon_anti_leakage_and_web_sources():
+    from taletomo.canon.models import CanonFact, Character, CharacterRole, TruthScope, WorldRule
+    from taletomo.generation.studio_agents import ResearcherAgent
+    from taletomo.planning.models import ArcSummary, Chapter
+    from taletomo.providers.adapters import ProviderResponse
+
+    user = get_user_model().objects.create_user(username="rsrch_u", password="pw")
+    project = PlanningService.create_project_with_scaffold(
+        owner=user, title="Grounded Research Test", premise="Test", target_chapters=5
+    )
+    ch2 = Chapter.objects.get(project=project, chapter_number=2)
+
+    WorldRule.objects.create(
+        project=project,
+        category=WorldRule.Category.PHYSICAL,
+        title="Iron Dampening",
+        rule_statement="Cold iron nullifies charms within three paces.",
+    )
+    Character.objects.create(
+        project=project, name="Sera", role=CharacterRole.PROTAGONIST, wounds_status="Sprained left wrist"
+    )
+    CanonFact.objects.create(
+        project=project,
+        subject="Sera",
+        predicate="knows",
+        value="the harbor password",
+        provenance="Chapter 1",
+        truth_scope=TruthScope.WORLD_TRUTH,
+    )
+    CanonFact.objects.create(
+        project=project,
+        subject="Sera",
+        predicate="betrays",
+        value="the guild in chapter 4",
+        provenance="Chapter 4",
+        truth_scope=TruthScope.WORLD_TRUTH,
+    )
+    ArcSummary.objects.create(
+        project=project, start_chapter=1, end_chapter=1, summary="Opening arrival at the docks.", is_locked=True
+    )
+
+    prompts = []
+
+    class _MockAdapter:
+        def __init__(self):
+            self.config = type("Cfg", (), {"name": "M", "get_model_for_task": lambda *a: "m"})()
+
+        def generate_text(self, prompt="", **kwargs):
+            prompts.append(prompt)
+            if "Generate 2 short factual web/Wikipedia search queries" in prompt:
+                return ProviderResponse(content="harbor customs inspection\n19th century docks", model="m")
+            return ProviderResponse(
+                content='{"focus": "docks", "key_facts": ["Cold iron blocks charms [1]"], "terminology": ["manifest"], "avoid_anachronisms": ["plastic crates"], "citations": ["[1] Harbor Customs"]}',
+                model="m",
+            )
+
+    def fake_search(queries):
+        assert queries == ["harbor customs inspection", "19th century docks"]
+        return [
+            {
+                "title": "Harbor Customs",
+                "url": "https://en.wikipedia.org/wiki/Customs",
+                "snippet": "Customs inspect cargo manifests before unloading.",
+                "provider": "wikipedia",
+            }
+        ]
+
+    brief = ResearcherAgent.research(
+        project=project,
+        chapter=ch2,
+        focus="harbor customs inspection",
+        adapter=_MockAdapter(),
+        web_search=True,
+        search_fn=fake_search,
+    )
+    assert len(prompts) == 2
+    final_prompt = prompts[1]
+    assert "Iron Dampening" in final_prompt
+    assert "Sprained left wrist" in final_prompt
+    assert "the harbor password" in final_prompt
+    assert "betrays" not in final_prompt  # future chapter fact excluded!
+    assert "Opening arrival at the docks." in final_prompt
+    assert "https://en.wikipedia.org/wiki/Customs" in final_prompt
+    assert len(brief["sources"]) == 1
+    assert brief["search_queries"] == ["harbor customs inspection", "19th century docks"]

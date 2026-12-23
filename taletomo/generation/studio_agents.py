@@ -11,7 +11,24 @@ from django.contrib.auth import get_user_model
 from django.db import close_old_connections, models
 from django.utils import timezone
 
-from taletomo.canon.models import Character, CharacterRelationship, CharacterRole, Faction, Item, Location, PlotThread, find_project_character
+from taletomo.canon.models import (
+    CanonFact,
+    Character,
+    CharacterRelationship,
+    CharacterRole,
+    Faction,
+    Item,
+    Location,
+    PlotThread,
+    TruthScope,
+    WorldRule,
+    find_project_character,
+)
+from taletomo.generation.research_tools import (
+    format_sources_block,
+    format_sources_for_log,
+    run_reference_search,
+)
 from taletomo.consistency.checker import ContinuityChecker
 from taletomo.consistency.models import ContinuityFinding, FindingSeverity, FindingStatus
 from taletomo.context.budget import BudgetCalculator
@@ -261,7 +278,115 @@ class ManagerAgent:
 
 
 class ResearcherAgent:
-    """Prepares a concise, genre-appropriate grounding brief before Architect/Writer execute."""
+    """Prepares a canon-grounded, web-cited brief before Architect/Writer execute."""
+
+    @classmethod
+    def gather_local_canon(cls, project: Project, chapter: Chapter) -> str:
+        """Pulls existing project canon/lore (anti-leakage safe) so Researcher never hallucinates over canon."""
+        parts: List[str] = []
+
+        rules = list(WorldRule.objects.filter(project=project).values_list("title", "rule_statement", "forbidden_violations")[:8])
+        if rules:
+            parts.append(
+                "World Rules:\n"
+                + "\n".join(
+                    f"- {t}: {(stmt or '')[:120]}" + (f" [Forbidden: {fv[:80]}]" if fv else "")
+                    for t, stmt, fv in rules
+                )
+            )
+
+        chars = list(project.characters.values_list("name", "role", "wounds_status", "goals")[:10])
+        if chars:
+            parts.append(
+                "Characters:\n"
+                + "\n".join(
+                    f"- {n} ({r})" + (f" [wound: {w[:60]}]" if w else "") + (f": {g[:70]}" if g else "")
+                    for n, r, w, g in chars
+                )
+            )
+
+        locs = list(project.locations.values_list("name", "region", "description")[:8])
+        if locs:
+            parts.append(
+                "Locations:\n"
+                + "\n".join(f"- {n}" + (f" ({reg})" if reg else "") + f": {(desc or '')[:70]}" for n, reg, desc in locs)
+            )
+
+        factions = list(project.factions.values_list("name", "goals")[:6])
+        if factions:
+            parts.append("Factions:\n" + "\n".join(f"- {n}: {(g or '')[:70]}" for n, g in factions))
+
+        items = list(Item.objects.filter(project=project).values_list("name", "description")[:6])
+        if items:
+            parts.append("Items:\n" + "\n".join(f"- {n}: {(d or '')[:70]}" for n, d in items))
+
+        fact_lines: List[str] = []
+        for f in CanonFact.objects.filter(
+            project=project, canonical_status=CanonFact.Status.CONFIRMED
+        ).order_by("-created_at")[:20]:
+            m = re.search(r"ch(?:apter)?\s*(\d+)", f.provenance or "", re.IGNORECASE)
+            if (
+                m
+                and int(m.group(1)) >= chapter.chapter_number
+                and f.truth_scope not in (TruthScope.PLAN_ONLY, TruthScope.AUTHOR_NOTE)
+            ):
+                continue
+            fact_lines.append(f"- {f.subject} {f.predicate}: {(f.value or '')[:90]}")
+            if len(fact_lines) >= 10:
+                break
+        if fact_lines:
+            parts.append("Confirmed Canon Facts:\n" + "\n".join(fact_lines))
+
+        arc_rows = list(ArcSummary.objects.filter(project=project).order_by("-is_locked", "-end_chapter")[:3])
+        if arc_rows:
+            parts.append(
+                "Recent/Pinned Arc Summaries:\n"
+                + "\n".join(f"- {a.range_label}: {a.summary[:220]}" for a in arc_rows if a.summary)
+            )
+
+        return "\n\n".join(parts)[:2400]
+
+    @classmethod
+    def build_search_queries(
+        cls,
+        project: Project,
+        chapter: Chapter,
+        focus: str,
+        steering_note: str,
+        adapter: BaseProviderAdapter,
+        model_name: Optional[str] = None,
+    ) -> List[str]:
+        """Generates 1-2 crisp external reference search queries; falls back deterministically."""
+        bible = getattr(project, "bible", None)
+        setting = (bible.world_setting[:240] if bible else "") or project.genre
+        topic = (focus or "").strip() or setting
+        try:
+            resp = adapter.generate_text(
+                prompt=(
+                    f"Generate 2 short factual web/Wikipedia search queries (3-6 words each, one per line, no quotes or bullets) "
+                    f"to ground this chapter in accurate real-world/domain facts.\n"
+                    f"Genre: {project.genre} | Setting: {setting}\n"
+                    f"Focus: {topic}\n"
+                    f"Author Direction: {(steering_note or '')[:180]}"
+                ),
+                system_prompt="Output ONLY 1-2 concise search queries, one per line.",
+                model=model_name,
+                max_tokens=80,
+                temperature=0.1,
+            )
+            record_agent_usage(project, "researcher", resp, chapter_number=chapter.chapter_number, adapter=adapter)
+            lines = [
+                re.sub(r"^(?:[\-\*•]\s+|\d+[\.\)]\s+)", "", ln).strip().strip('"\'')
+                for ln in (resp.content or "").splitlines()
+            ]
+            queries = [ln[:80] for ln in lines if len(ln) >= 3][:2]
+            if queries:
+                return queries
+        except Exception as exc:
+            logger.debug("Research query generation fallback: %s", exc)
+        fallback = re.sub(r"[^a-zA-Z0-9\s\-]", " ", topic).strip()
+        words = fallback.split()[:6]
+        return [" ".join(words)] if words else []
 
     @classmethod
     def research(
@@ -271,7 +396,12 @@ class ResearcherAgent:
         focus: str = "",
         steering_note: str = "",
         adapter: Optional[BaseProviderAdapter] = None,
+        web_search: Optional[bool] = None,
+        search_fn=None,
     ) -> Dict[str, Any]:
+        from django.conf import settings
+
+        explicit_adapter = adapter is not None
         if adapter is None:
             adapter = ProviderGateway.get_adapter_with_fallback(user=project.owner, project=project, task="planning")
 
@@ -284,6 +414,30 @@ class ResearcherAgent:
         rules = "\n".join(f"- {r}" for r in (bible.magic_tech_rules or [])[:5]) if bible else ""
         topic = (focus or "").strip() or f"{project.genre} grounding, procedures, setting details, and period/world authenticity"
 
+        # 1. Local canon & lore retrieval (always runs, zero external cost)
+        local_canon = cls.gather_local_canon(project, chapter)
+
+        # 2. Optional external reference search (enabled by default in live runs, off for explicit mock adapters)
+        do_search = (
+            web_search
+            if web_search is not None
+            else (not explicit_adapter and bool(getattr(settings, "RESEARCHER_WEB_SEARCH", True)))
+        )
+        queries: List[str] = []
+        sources: List[Dict[str, str]] = []
+        if do_search:
+            queries = cls.build_search_queries(project, chapter, topic, steering_note, adapter, model_name=model_name)
+            if queries:
+                fn = search_fn or run_reference_search
+                try:
+                    sources = list(fn(queries) or [])[:5]
+                except Exception as exc:
+                    logger.warning("Researcher external search failed: %s", exc)
+                    sources = []
+
+        sources_block = format_sources_block(sources)
+        canon_block = f"\nPROJECT CANON & LORE (authoritative):\n{local_canon}\n" if local_canon else ""
+
         prompt = (
             "TASK: RESEARCH_CHAPTER_BRIEF\n"
             f"Novel: {project.title} | Genre: {project.genre} | Tone: {project.tone}\n"
@@ -292,29 +446,36 @@ class ResearcherAgent:
             f"Chapter {chapter.chapter_number}: {chapter.title or 'Untitled'}\n"
             f"Research Focus: {topic}\n"
             f"Author Direction: {(steering_note or '').strip()[:300] or 'None'}\n"
-            f"Pinned Chapter Note: {(chapter.author_notes or '').strip()[:240] or 'None'}\n\n"
-            "Produce a tight grounding brief so the Architect and Writer get facts, terminology, "
-            "and sensory realism right without anachronisms or rule violations.\n"
+            f"Pinned Chapter Note: {(chapter.author_notes or '').strip()[:240] or 'None'}\n"
+            f"{canon_block}"
+            f"{(chr(10) + sources_block + chr(10)) if sources_block else ''}\n"
+            "Produce a tight grounding brief grounded in the PROJECT CANON and VERIFIED EXTERNAL SOURCES above. "
+            "Do NOT invent facts contradicting canon. Cite external sources as [1], [2] when used.\n"
             "Return ONLY valid JSON:\n"
             '{"focus": "", "key_facts": ["<3-5 crisp grounded facts/constraints>"], '
-            '"terminology": ["<3-6 authentic terms>"], "avoid_anachronisms": ["<1-3 mistakes to avoid>"]}'
+            '"terminology": ["<3-6 authentic terms>"], "avoid_anachronisms": ["<1-3 mistakes to avoid>"], '
+            '"citations": ["<e.g. [1] Source Title>"]}'
         )
 
         validated, _ = _generate_validated_json(
             adapter=adapter,
             prompt=prompt,
             system_prompt=(
-                "You are a concise literary researcher & world-consistency advisor for any genre. "
-                "Provide actionable factual/lore constraints. Respond with valid JSON only."
+                "You are a factual literary researcher & world-consistency advisor for any genre. "
+                "Ground every constraint in provided canon and external sources; never fabricate citations. "
+                "Respond with valid JSON only."
             ),
             schema_cls=_ResearchBriefSchema,
             model=model_name,
-            max_tokens=700,
+            max_tokens=750,
             temperature=0.2,
             retries=1,
             usage_ctx={"project": project, "role": "researcher", "chapter_number": chapter.chapter_number},
         )
-        return validated.model_dump()
+        out = validated.model_dump()
+        out["search_queries"] = queries
+        out["sources"] = sources
+        return out
 
     @staticmethod
     def inject_into_plan(chapter: Chapter, brief: Dict[str, Any]):
@@ -1436,12 +1597,15 @@ class AutonomousNovelRunner:
                 ResearcherAgent.inject_into_plan(chapter, brief)
                 facts_preview = " | ".join(str(f)[:90] for f in (brief.get("key_facts") or [])[:3])
                 terms_preview = ", ".join(str(t) for t in (brief.get("terminology") or [])[:5])
+                sources = brief.get("sources") or []
+                src_log = format_sources_for_log(sources)
+                detail_parts = [p for p in [facts_preview, f"Terms: {terms_preview}" if terms_preview else "", src_log] if p]
                 cls.log_event(
                     project,
                     "researcher",
-                    f"Brief ready ({len(brief.get('key_facts') or [])} facts, {len(brief.get('terminology') or [])} terms).",
+                    f"Brief ready ({len(brief.get('key_facts') or [])} facts, {len(brief.get('terminology') or [])} terms, {len(sources)} source(s)).",
                     chapter_number=chapter.chapter_number,
-                    detail=(facts_preview + (f"\nTerms: {terms_preview}" if terms_preview else "")).strip(),
+                    detail="\n".join(detail_parts).strip(),
                 )
             except Exception as exc:
                 logger.warning("Researcher step failed for ch %s: %s", chapter.chapter_number, exc)

@@ -215,9 +215,11 @@ class _ManagerPlanSchema(BaseModel):
 
 class _ResearchBriefSchema(BaseModel):
     focus: str = ""
+    search_queries: List[str] = Field(default_factory=list)
     key_facts: List[str] = Field(default_factory=list)
     terminology: List[str] = Field(default_factory=list)
     avoid_anachronisms: List[str] = Field(default_factory=list)
+    citations: List[str] = Field(default_factory=list)
 
 
 class _ManagerQASchema(BaseModel):
