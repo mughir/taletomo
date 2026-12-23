@@ -21,25 +21,31 @@ logger = logging.getLogger(__name__)
 # verb operates the impaired limb. A wound only counts as physical impairment
 # when an impairment word co-occurs, so "afraid of crowds" never blocks prose.
 
-IMPAIRMENT_WORDS = (
+SEVERE_IMPAIRMENT_WORDS = (
     "broken",
     "shattered",
     "fractured",
-    "cracked",
-    "sprained",
-    "strained",
-    "torn",
-    "burned",
-    "bandaged",
     "missing",
     "amputated",
     "paralyzed",
-    "numb",
     "dislocated",
+    "torn",
+)
+
+MILD_IMPAIRMENT_WORDS = (
+    "cracked",
+    "sprained",
+    "strained",
+    "burned",
+    "bandaged",
+    "numb",
     "bruised",
+    "sore",
     "wounded",
     "injured",
 )
+
+IMPAIRMENT_WORDS = SEVERE_IMPAIRMENT_WORDS + MILD_IMPAIRMENT_WORDS
 
 _LIMB_WORDS = (
     "hands?|arms?|fists?|wrists?|fingers?|thumbs?|legs?|feet|knees?|"
@@ -165,6 +171,9 @@ class ContinuityChecker:
             injuries = _extract_impaired_limbs(char.wounds_status)
             if not injuries:
                 continue
+            wounds_lower = char.wounds_status.lower()
+            is_severe = any(w in wounds_lower for w in SEVERE_IMPAIRMENT_WORDS)
+            sev = FindingSeverity.BLOCKER if is_severe else FindingSeverity.WARNING
             for action in _match_injury_actions(prose_lower, injuries)[:3]:
                 findings.append(
                     ContinuityFinding(
@@ -172,8 +181,8 @@ class ContinuityChecker:
                         chapter=chapter,
                         draft_id=clean_id,
                         category=FindingCategory.INJURY,
-                        severity=FindingSeverity.BLOCKER,
-                        confidence=0.95,
+                        severity=sev,
+                        confidence=0.95 if is_severe else 0.7,
                         claim=(
                             f"{char.name} performed action '{action}', violating documented "
                             f"physical status: {char.wounds_status}."

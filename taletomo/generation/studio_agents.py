@@ -2498,47 +2498,47 @@ class AutonomousNovelRunner:
                 chapter.save(update_fields=["active_draft_id", "updated_at"])
                 cls.cleanup_superseded_findings(chapter, draft.id)
                 AutoPilotService.auto_advance_chapter(project, chapter, user)
-            cls._carry_lesson_forward(project, chapter.chapter_number, critique.get("next_chapter_note", ""))
-            try:
-                cls.maybe_update_arc_summary(project=project, chapter_number=chapter.chapter_number, adapter=extraction_adapter)
-            except Exception as exc:
-                logger.warning("Arc summary rollup failed at ch %s: %s", chapter.chapter_number, exc)
-            try:
-                cls.maybe_save_backup_snapshot(project=project, chapter_number=chapter.chapter_number)
-            except Exception as exc:
-                logger.warning("Backup snapshot failed at ch %s: %s", chapter.chapter_number, exc)
-            try:
-                steward_res = WorldStewardAgent.update_from_chapter(
-                    project=project, chapter=chapter, prose=draft.prose_content, adapter=extraction_adapter
-                )
-                added = (
-                    len(steward_res["added_characters"])
-                    + len(steward_res["added_factions"])
-                    + len(steward_res["added_locations"])
-                )
-                ledger_note = (steward_res.get("ledger") or {}).get("date") or ""
-                extra_bits = []
-                if steward_res["added_characters"]:
-                    extra_bits.append("Chars: " + ", ".join(steward_res["added_characters"]))
-                if steward_res["added_factions"]:
-                    extra_bits.append("Factions: " + ", ".join(steward_res["added_factions"]))
-                if steward_res["added_locations"]:
-                    extra_bits.append("Locations: " + ", ".join(steward_res["added_locations"]))
-                cls.log_event(
-                    project,
-                    "system",
-                    f"Committed Ch {chapter.chapter_number} · Ledger {ledger_note or 'updated'} · {added} new canon entities promoted.",
-                    chapter_number=chapter.chapter_number,
-                    detail=" | ".join(extra_bits),
-                )
-            except Exception as exc:
-                logger.warning("WorldSteward update failed on ch %s: %s", chapter.chapter_number, exc)
-                cls.log_event(
-                    project,
-                    "system",
-                    f"Committed Chapter {chapter.chapter_number} ({draft.word_count} words, Reader {critique.get('score', '-')}/10, {revisions_done} rev).",
-                    chapter_number=chapter.chapter_number,
-                )
+                cls._carry_lesson_forward(project, chapter.chapter_number, critique.get("next_chapter_note", ""))
+                try:
+                    cls.maybe_update_arc_summary(project=project, chapter_number=chapter.chapter_number, adapter=extraction_adapter)
+                except Exception as exc:
+                    logger.warning("Arc summary rollup failed at ch %s: %s", chapter.chapter_number, exc)
+                try:
+                    cls.maybe_save_backup_snapshot(project=project, chapter_number=chapter.chapter_number)
+                except Exception as exc:
+                    logger.warning("Backup snapshot failed at ch %s: %s", chapter.chapter_number, exc)
+                try:
+                    steward_res = WorldStewardAgent.update_from_chapter(
+                        project=project, chapter=chapter, prose=draft.prose_content, adapter=extraction_adapter
+                    )
+                    added = (
+                        len(steward_res["added_characters"])
+                        + len(steward_res["added_factions"])
+                        + len(steward_res["added_locations"])
+                    )
+                    ledger_note = (steward_res.get("ledger") or {}).get("date") or ""
+                    extra_bits = []
+                    if steward_res["added_characters"]:
+                        extra_bits.append("Chars: " + ", ".join(steward_res["added_characters"]))
+                    if steward_res["added_factions"]:
+                        extra_bits.append("Factions: " + ", ".join(steward_res["added_factions"]))
+                    if steward_res["added_locations"]:
+                        extra_bits.append("Locations: " + ", ".join(steward_res["added_locations"]))
+                    cls.log_event(
+                        project,
+                        "system",
+                        f"Committed Ch {chapter.chapter_number} · Ledger {ledger_note or 'updated'} · {added} new canon entities promoted.",
+                        chapter_number=chapter.chapter_number,
+                        detail=" | ".join(extra_bits),
+                    )
+                except Exception as exc:
+                    logger.warning("WorldSteward update failed on ch %s: %s", chapter.chapter_number, exc)
+                    cls.log_event(
+                        project,
+                        "system",
+                        f"Committed Chapter {chapter.chapter_number} ({draft.word_count} words, Reader {critique.get('score', '-')}/10, {revisions_done} rev).",
+                        chapter_number=chapter.chapter_number,
+                    )
 
         return {**feedback, "qa_approved": qa_approved, "held": held_for_qa}
 

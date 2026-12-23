@@ -70,6 +70,25 @@ def test_continuity_detects_injured_limb():
 
 
 @pytest.mark.django_db
+def test_mild_bruised_or_sore_wound_is_warning_not_blocker():
+    user = User.objects.create_user(username="mild_injury_tester")
+    project = PlanningService.create_project_with_scaffold(
+        owner=user, title="Mild Injury Test", premise="Testing mild wound severity."
+    )
+    ch1 = Chapter.objects.get(project=project, chapter_number=1)
+    Character.objects.create(
+        project=project,
+        name="Lin",
+        wounds_status="Sore wrists and bruised ache from Monday's conflict",
+    )
+
+    findings = ContinuityChecker.run_deterministic_checks(ch1, "Lin lifted both hands to steady the teacup.")
+    injury_findings = [f for f in findings if f.category == FindingCategory.INJURY]
+    assert len(injury_findings) >= 1
+    assert all(f.severity == FindingSeverity.WARNING for f in injury_findings)
+
+
+@pytest.mark.django_db
 def test_non_list_model_critique_response_is_not_silently_treated_as_clean():
     user = User.objects.create_user(username="malformed_critique_author")
     project = PlanningService.create_project_with_scaffold(
