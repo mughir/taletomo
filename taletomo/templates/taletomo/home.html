@@ -79,8 +79,8 @@
                 <span class="badge {% if job.status == 'ready' %}badge-success{% elif job.status == 'failed' %}badge-blocker{% else %}badge-subtle{% endif %}">{{ job.status|title }}</span>
               </div>
               <p>{{ job.project.title }}</p>
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:2px;">
-                <span class="activity-stage" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{ job.stage }}</span>
+              <div class="activity-stage-row">
+                <span class="activity-stage">{{ job.stage }}</span>
                 <a href="{% url 'taletomo:job_detail' job.id %}" class="activity-link">Inspect →</a>
               </div>
             </li>

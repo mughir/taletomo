@@ -1,8 +1,24 @@
 # TaleTomo — AI Web-Novel Maker
 
-**Grow a premise into an epic world.** TaleTomo is a server-rendered Django application for planning, drafting, and continuity governance across long-form serialized fiction.
+**Grow a premise into an epic world.** TaleTomo is a server-rendered Django writing studio for planning, drafting, orchestrating, and governing long-form serialized fiction — across any genre, from short stories to 4,000-chapter epics.
 
-> **Status (December 1, 2026, WIB):** Full modular-monolith architecture with 10 Django apps, 1-Hop Canon Graph Retrieval (`CanonGraph`), Interactive Prose Co-Pilot, Dialogue Voice Guard, Foreshadowing Matrix, Modular Scene Re-Roll, and Distraction-Free Reader Mode with Auto-Pilot. The comprehensive test suite passes **205 tests (1 skipped)**. See [System Architecture & Conformance Reference](docs/ARCHITECTURE.md).
+> **Status (December 23, 2026):** Full modular-monolith architecture with 10 Django apps, a **Manager-Orchestrated Autonomous Agent Studio** (`ManagerAgent` → `ResearcherAgent` → `ArchitectPlannerAgent` → Writer → Editor → `ReaderCriticAgent` → `WorldStewardAgent`), **Manager Final QA sign-off**, fixed **left-sidebar desktop studio UI** with active-novel switcher, **1-Hop Canon Graph Retrieval (`CanonGraph`)**, **Interactive Prose Co-Pilot**, **Optional Immersive Reader Mode** with server-backed bookmarks, and standalone **`manage.py autorun` CLI**. Test suite: **227 passed, 1 skipped** (`pytest`). See [System Architecture & Conformance Reference](docs/ARCHITECTURE.md).
+
+---
+
+## Screenshots
+
+### Writing Desk & Left-Sidebar Studio Shell
+![TaleTomo Writing Desk](docs/screenshots/writing-desk.png)
+
+### Autonomous Agent Studio (Manager, Researcher, Architect, Writer, Editor, Reader)
+![TaleTomo Agent Studio](docs/screenshots/agent-studio.png)
+
+### Chapter Editor Workbench (Beat Checklist, Pinned Notes, Co-Pilot, Sticky Inspector)
+![TaleTomo Chapter Editor](docs/screenshots/chapter-editor.png)
+
+### Reader Mode (Optional Immersive Toggle, TOC Search & Bookmark Sync)
+![TaleTomo Reader Mode](docs/screenshots/reader-mode.png)
 
 ---
 
@@ -10,72 +26,64 @@
 
 ```mermaid
 flowchart TD
-    subgraph UI["Authoring & Reading Interface"]
-        WebUI["Web Studio (Server-rendered + Vue islands)"]
-        CoPilotDrawer["Interactive Prose Co-Pilot & Zen Editor"]
-        ReaderMode["Distraction-Free Reader Mode"]
-        CharDashboard["Dramatis Personae & Foreshadowing Matrix"]
+    subgraph UI["Studio Shell (Fixed Left Sidebar + Responsive Mobile Drawer)"]
+        Desk["Writing Desk & Novel Switcher"]
+        StudioUI["Agent Studio (Thought Stream, Filters, Live Steer, Sparkline)"]
+        EditorUI["Chapter Editor (Beat Checklist, Pinned Notes, Co-Pilot, Zen)"]
+        ReaderUI["Reader Mode (Studio / Immersive Toggle, TOC Search, Bookmarks)"]
     end
 
-    subgraph Core["Core Application Engines"]
+    subgraph Agents["Manager-Orchestrated Multi-Agent Studio"]
+        Manager["ManagerAgent (Workflow Dispatch & Final QA Sign-Off)"]
+        Researcher["ResearcherAgent (Grounding Briefs & Terminology)"]
+        Architect["ArchitectPlannerAgent (Contracts, Arcs & Dormant Thread Nudges)"]
+        Writer["GenerationPipeline (Multi-Scene Drafting & Scene Re-Roll)"]
+        Editor["EditorRevisionAgent + Continuity / Voice / Repetition Guards"]
+        Reader["ReaderCriticAgent (Score 1–10, Pacing, Hook & Next-Ch Lesson)"]
+        Steward["WorldStewardAgent (Story Ledger, Entity Promotion, Relationships)"]
+    end
+
+    subgraph Infra["Persistence, Safety & Execution"]
         Context["ContextAssembler (Hybrid RRF + 1-Hop CanonGraph)"]
-        Pipeline["GenerationPipeline (Multi-Scene Drafting & Scene Re-Roll)"]
-        CoPilotSvc["ProseCoPilotService (Editorial Rewrites & Word Diffs)"]
-        AutoPilot["AutoPilotService (Hands-Off Reader Progression)"]
-        Continuity["ContinuityChecker & DialogueVoiceAuditor"]
-        Extractor["CanonExtractionService (Two-Phase Review & Atomic Commits)"]
-        Branching["PlanningService (What-If Timeline Branching)"]
-        Export["ExportService (EPUB, DOCX, WebNovel, JSON)"]
-    end
-
-    subgraph Async["Background Workers & Persistence"]
-        Redis[("Redis Broker")]
-        Worker["Celery Worker (with Lease Heartbeats)"]
-        Beat["Celery Beat (60s Stale-Job Reaper)"]
+        CLI["manage.py autorun (Decoupled Overnight Runner)"]
+        Worker["Celery Worker + Beat (Redis Broker, Leases & Reaper)"]
         DB[("PostgreSQL 16 (pgvector) / SQLite Fallback")]
     end
 
-    UI --> Core
-    Core --> Async
+    UI --> Agents
+    Agents --> Context
+    Agents --> Infra
 ```
 
 ---
 
 ## Core Capabilities
 
-- **Interactive Worldbuilding Wizard:** Multi-step guided interview that scaffolds the complete story architecture: Genre/Premise ➔ World Setting & Magic System ➔ Factions & Power Dynamics ➔ AI Cast Proposal ➔ Spine & Volumes.
-- **Character Design, Voice Profiling & Relationship Matrix:**
-  - Rich profiles with visual `appearance`, distinctive `dialogue_style` (voice profile), active `wounds_status`, vitality (`is_alive`), `goals`, `internal_need`, `traits`, and subjective `beliefs`.
-  - Pairwise `CharacterRelationship` model tracking social tension (`friendly`, `hostile`, `tense`, `neutral`, `complex`).
-  - Real-time Scene & POV Presence Tracker analyzing character appearances across all chapters and scene breakdowns.
-- **Hybrid Dense + Sparse Vector Retrieval (RRF) & 1-Hop Canon Graph (`CanonGraph`):**
-  - Combines sparse keyword scoring with vector cosine embeddings via Reciprocal Rank Fusion (RRF), then propagates 1-hop relevance across `CharacterRelationship`, `Item` (`current_holder`, `current_location`, `plot_thread`), `Faction` (`members`, `alliances`), and alias-matched `CanonFact` edges.
-  - Enriches active `PlotThread` entries with the latest pre-chapter `PlotThreadBreadcrumb` milestone and preserves chronological recency tiebreaking and strict deterministic anti-leakage invariants (preventing future facts, breadcrumbs, or item destruction from leaking into early scenes).
-- **Composite Multi-Scene Drafting & Modular Scene Re-Roll:**
-  - Slices chapter contracts into granular scene prompts with per-scene token allocations and rolling context propagation.
-  - Supports surgical single-scene re-rolls (`execute_scene_reroll`) with bidirectional sandwich context (~250 words before/after).
-- **Interactive Prose Co-Pilot & Zen Editor:**
-  - In-editor editorial directives (`show_not_tell`, `sensory_immersion`, `punch_up_dialogue`, `intensify_tension`, `expand`, `fix_continuity`, `voice_align`, `infill_bridge`), plus Zen Focus Mode and a live word counter.
-  - Word-level HTML diff calculation (`<ins>` and `<del>`).
-  - Injects character voice guidelines into rewrite prompts to preserve spoken voice consistency.
-- **Dialogue Voice Guard & Foreshadowing Matrix:**
-  - `DialogueExtractor` and `DialogueVoiceAuditor` audit spoken dialogue for formality clashes, anachronisms, third-person violations, and terse cadence mismatches.
-  - `PlotThread` dormancy telemetry, `PlotThreadBreadcrumb` milestones, `Item.plot_thread` Chekhov's Gun tracking, and a visual horizontal matrix (`project_threads_matrix`).
-- **Distraction-Free Reader Mode & Auto-Pilot:**
-  - Dedicated reading view with typography and theme controls, plus `AutoPilotService` for on-demand chapter generation and automatic canon progression.
-- **Story Timeline Branching ("What-If" Timelines):**
-  - Diverge stories into parallel realities starting from any chapter.
-  - Fully isolates branched projects while cloning bibles, spines, volumes, arcs, canon entities, relationships, items, and historical drafts.
-- **Dynamic Rolling Horizon Replanning:**
-  - Automatically adapts future uncommitted chapter contracts to reflect active character injuries, open plot threads, and newly confirmed canon facts.
-- **Item & Inventory Continuity:**
-  - Tracks unique artifacts, weapons, and relics (`Item`) with temporal destruction chapters, current holders, and locations.
-- **Multi-Format Publishing Suite:**
-  - Single-click export to **EPUB** (validated eBook package with styled CSS), **DOCX** (Word manuscript), **Web Novel HTML** (interactive reader with theme toggles), **Markdown**, and cryptographically verified **JSON Backup/Restore** with zero secret leakage.
-- **Multi-Model Task Routing & Security:**
-  - Custom task routing profiles (drafting, planning, extraction, copilot, continuity) across providers.
-  - SSRF protection rejecting loopback, cloud metadata, private subnets, CGNAT, and unsafe URI schemes.
-  - Fernet encryption for API keys at rest.
+- **Manager-Orchestrated Autonomous Agent Studio (`/projects/<id>/studio/`):**
+  - **`ManagerAgent` (Showrunner):** runs first on every chapter, chooses the specialist order (`researcher`, `architect`, `writer`, `editor`, `reader`, `steward`), enforces safe pipeline invariants, and runs **Final QA** sign-off (can push back even when Reader hits the target score — e.g. `8/10 → 9/10` — capped safely at 2 vetoes).
+  - **`ResearcherAgent`:** produces concise, genre-appropriate grounding briefs (`key_facts`, `terminology`, `avoid_anachronisms`) injected into chapter contracts before planning/writing.
+  - **`ArchitectPlannerAgent`:** replaces placeholder beats with concrete objectives, scenes, and titles; nudges dormant `PlotThread`s and unused Chekhov's Guns back into the arc; receives long-horizon 25-chapter Arc Summaries.
+  - **Writer (`GenerationPipeline`):** composite multi-scene drafting with rolling context, `ContextAssembler` (Hybrid RRF + 1-Hop `CanonGraph`), and strict anti-leakage.
+  - **Editor (`EditorRevisionAgent` + Deterministic Guards):** continuity audit, **anti-repetition 4-gram scanner**, **POV/tense/dialogue-ratio drift auditor**, and **word-count trim/expand directives**.
+  - **`ReaderCriticAgent`:** scores `overall`, `hook_strength`, `pacing`, and `emotional_payoff` (`1–10`) and carries lessons forward into the next chapter.
+  - **`WorldStewardAgent`:** maintains the genre-agnostic **Story Ledger** (`date`, `current_arc`, `resources`, `stakes`, `position`, `holdings`), auto-promotes recurring entities with **alias-aware fuzzy deduplication**, evolves pairwise `CharacterRelationship` tension, and updates `wounds_status`.
+- **Live Controls & Full Author Agency:**
+  - Persistent indexed **`AgentLog`** thought history filterable by **chapter** and **agent role** (`Mgr`, `Rsrch`, `Arch`, `Writer`, `Editor`, `Reader`, `Author`, `Sys`).
+  - Mid-run **live steering chat** (`Ctrl+Enter`) and **pinned per-chapter author notes**.
+  - **Auto-Run guardrails:** `Start / Pause / Stop`, `Max revisions (0 = ∞)`, `Pause every N`, **Token cap**, **Cost cap (\$)**, pre-flight credential/budget validation, stale-thread recovery, and **automatic JSON backup snapshots** every 25 chapters.
+  - **Retroactive chapter revision (`Unlock & Revise Chapter`):** revises earlier chapters into new `DraftArtifact` versions while preserving full version history for diffing.
+  - **Quality Sparkline & Live Token Telemetry** in the Studio header & Ledger tab.
+- **Compact Desktop Studio UI:**
+  - Fixed 224px left sidebar fitting all workspace & project links cleanly at `1280×800` with an **Active novel switcher** dropdown (`●` live run indicator) and mobile slide-out drawer.
+  - Compact **Chapter Editor** with sticky scrollable Story Inspector, collapsed Prose Co-Pilot bar, live **Beat Checklist**, **Pinned Chapter Note**, and `Ctrl+S` / `Escape` shortcuts.
+  - **Reader Mode** with **optional Immersive toggle** (default Studio Mode matching the app palette, persisted in `localStorage`), live **TOC search & `#` jump**, markdown inline formatting, and **server-backed reading bookmarks** with auto-scroll restore and `Continue Ch X` buttons.
+- **Worldbuilding, Branching & Multi-Format Export:**
+  - 5-step **Worldbuilding Wizard**, **Dramatis Personae & Voice Profiles**, **Foreshadowing Matrix**, **What-If Timeline Branching**, **Rolling Horizon Replanning**.
+  - Export to **EPUB 3**, **DOCX**, **Web-Novel HTML**, **Markdown**, and **SHA-256 checksummed zero-secret JSON Backup/Restore**.
+  - Project management: **Archive / Unarchive**, **Duplicate**, and soft **Delete**.
+- **Multi-Model Routing & Security:**
+  - Full provider management (`/settings/providers/`): Add, **Edit**, **Rotate Key**, **Set Default**, **Enable/Disable**, **Delete**, and **Test connection**, with explicit agent role routing labels and reasoning-model `extra_payload` support (e.g. Z.ai `glm-5.3-flash` with `{"thinking": {"type": "disabled"}}`).
+  - Hardened against SSRF (`follow_redirects=False` + internal/metadata IP blocking), open redirects (`url_has_allowed_host_and_scheme`), XSS (`html.escape` on diffs/markdown/logs), Fernet encryption at rest, and secret redaction (including `sk-...`, Bearer tokens, and dotted provider keys).
 
 ---
 
@@ -83,23 +91,30 @@ flowchart TD
 
 Requirements: Python 3.12+ and dependencies in `pyproject.toml`.
 
-```bash
+```powershell
 # Set up virtual environment
 uv venv .venv --python 3.12
-uv pip install --python .venv/Scripts/python.exe -e ".[dev]"  # Windows
-# On macOS/Linux, use .venv/bin/python instead.
+uv pip install --python .venv/Scripts/python.exe -e ".[dev]"
 
-# Run migrations and setup admin
+# Run migrations and create an admin/author user
 .venv/Scripts/python.exe manage.py migrate
 .venv/Scripts/python.exe manage.py createsuperuser
 
-# Start development server
-.venv/Scripts/python.exe manage.py runserver
+# Start local dev server (SQLite + in-process tasks)
+$env:CELERY_ALWAYS_EAGER="True"
+.venv/Scripts/python.exe manage.py runserver 127.0.0.1:8088 --noreload
 ```
 
-For background asynchronous drafting, start Redis and a Celery worker:
-```bash
-# In separate terminal:
+*(Use `--noreload` during long browser-triggered Auto-Runs so code changes don't restart the in-memory thread. For rock-solid overnight 800-chapter runs decoupled from the web server, use the standalone CLI:)*
+
+```powershell
+.venv/Scripts/python.exe manage.py autorun <project_id> --target 800 --gate 8 --max-revisions 0 --pause-every 0
+```
+
+For full async Redis/Celery execution:
+```powershell
+docker compose up --build
+# or locally with Redis running:
 .venv/Scripts/python.exe -m celery -A config worker -l INFO --pool=solo
 ```
 
@@ -107,23 +122,16 @@ For background asynchronous drafting, start Redis and a Celery worker:
 
 ## Verification & Checks
 
-```bash
-# Run complete test suite (205 passed, 1 skipped)
-.venv/Scripts/python.exe -m pytest -q
-
-# System integrity and migration check
+```powershell
 .venv/Scripts/python.exe manage.py check
 .venv/Scripts/python.exe manage.py makemigrations --check --dry-run
+.venv/Scripts/python.exe -m pytest -q
 ```
-
-- **`pytest`:** **205 passed, 1 skipped**.
-- **`manage.py check`:** **0 issues identified**.
-- **`makemigrations --check --dry-run`:** **No pending changes**.
 
 ---
 
-## Documentation Links
+## Documentation
 
 - [Step-by-Step Usage Guideline](docs/USAGE_GUIDE.md)
-- [System Architecture, Subsystems & Diagrams](docs/ARCHITECTURE.md)
+- [System Architecture & Conformance Reference](docs/ARCHITECTURE.md)
 - [Product Requirements Document (PRD)](docs/PRD.md)
