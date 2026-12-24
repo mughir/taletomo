@@ -1653,3 +1653,51 @@ def test_qa_approval_gate_blocks_commit_and_stuck_escalates_to_manager():
     assert res["held"] is True
     assert ch1.status == Chapter.Status.REVIEW
     assert AgentLog.objects.filter(project=project, role="manager", message__icontains="cannot commit/lock without Manager Final QA approval").exists()
+
+
+@pytest.mark.django_db
+def test_short_novel_target_and_architect_pacing_premise():
+    from taletomo.generation.models import DraftArtifact, DraftStatus
+    from taletomo.generation.studio_agents import ArchitectPlannerAgent
+    from taletomo.planning.models import Chapter
+    from taletomo.providers.adapters import ProviderResponse
+
+    user = get_user_model().objects.create_user(username="pace_u", password="pw")
+    project = PlanningService.create_project_with_scaffold(
+        owner=user,
+        title="Twenty-Chapter Story",
+        premise="Two rivals reconcile and build a partnership by the final chapter.",
+        target_chapters=20,
+    )
+    assert project.target_chapters == 20
+    assert project.auto_run_target_chapter == 20
+
+    # Simulate an uncommitted prior chapter with blank current_summary
+    ch18 = Chapter.objects.create(project=project, chapter_number=18, title="The Truce", status=Chapter.Status.REVIEW)
+    d18 = DraftArtifact.objects.create(
+        chapter=ch18, version_number=1, prose_content="They finally admitted they needed each other to win the finals.", word_count=12, status=DraftStatus.UNDER_REVIEW
+    )
+    ch18.active_draft_id = d18.id
+    ch18.save(update_fields=["active_draft_id"])
+    ch19 = Chapter.objects.create(project=project, chapter_number=19, title="Chapter 19", status=Chapter.Status.UNPLANNED)
+
+    seen_prompts = []
+
+    class _PaceAdapter:
+        def __init__(self):
+            self.config = type("Cfg", (), {"name": "P", "get_model_for_task": lambda *a: "m"})()
+
+        def generate_text(self, prompt="", **kwargs):
+            seen_prompts.append(prompt)
+            return ProviderResponse(
+                content='{"title": "Final Turn", "objectives": ["Pay off partnership"], "required_beats": ["Decisive resolution"], "prohibited_outcomes": [], "scenes": [{"scene_order": 1, "objective": "Climax", "conflict": "Stakes", "estimated_words": 800}]}',
+                model="m",
+            )
+
+    ArchitectPlannerAgent.plan_chapter(ch19, adapter=_PaceAdapter())
+    assert len(seen_prompts) == 1
+    p = seen_prompts[0]
+    assert "Chapter Number: 19 of 20 (95%" in p
+    assert "Act 4 — Finale & Resolution" in p
+    assert "Two rivals reconcile and build a partnership" in p
+    assert "They finally admitted they needed each other" in p

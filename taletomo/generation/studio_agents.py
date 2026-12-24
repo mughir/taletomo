@@ -902,14 +902,37 @@ class ArchitectPlannerAgent:
             Chapter.objects.filter(
                 project=project, chapter_number__lt=chapter.chapter_number
             )
-            .order_by("-chapter_number")[:3]
-            .values("chapter_number", "title", "current_summary")
+            .select_related("plan")
+            .order_by("-chapter_number")[:5]
         )
         prev_chapters.reverse()
-        recent_ctx = "\n".join(
-            f"- Ch {c['chapter_number']} ({c['title'] or 'Untitled'}): {(c['current_summary'] or '')[:240]}"
-            for c in prev_chapters
-        ) or "- This is the opening chapter."
+        prev_draft_ids = [c.active_draft_id for c in prev_chapters if c.active_draft_id and not (c.current_summary or "").strip()]
+        prev_draft_map = {
+            d.id: d.prose_content
+            for d in DraftArtifact.objects.filter(id__in=prev_draft_ids).only("id", "prose_content")
+        } if prev_draft_ids else {}
+        recent_lines = []
+        for c in prev_chapters:
+            recap = (c.current_summary or "").strip()
+            if not recap:
+                prose = prev_draft_map.get(c.active_draft_id) or ""
+                if prose.strip():
+                    recap = prose.strip()[-240:]
+                elif getattr(c, "plan", None) and c.plan.objectives:
+                    recap = "; ".join(str(o) for o in c.plan.objectives[:2])
+            recent_lines.append(f"- Ch {c.chapter_number} ({c.title or 'Untitled'}): {recap[:260]}")
+        recent_ctx = "\n".join(recent_lines) or "- This is the opening chapter."
+
+        total_ch = max(1, int(project.target_chapters or 1))
+        pct = min(100, round(chapter.chapter_number / total_ch * 100))
+        if pct <= 25:
+            pacing_phase = f"Act 1 — Setup & Inciting Spark ({pct}% of {total_ch}-chapter story). Establish characters, premise, and momentum fast."
+        elif pct <= 65:
+            pacing_phase = f"Act 2 — Escalation & Turning Points ({pct}% of {total_ch}-chapter story). Deliver concrete relationship/plot milestones — DO NOT stall or repeat earlier props/scenes."
+        elif pct <= 88:
+            pacing_phase = f"Act 3 — Climax & Major Payoffs ({pct}% of {total_ch}-chapter story). Fulfill the core premise promises now with irreversible shifts, confessions, or decisive confrontations."
+        else:
+            pacing_phase = f"Act 4 — Finale & Resolution ({pct}% of {total_ch}-chapter story). Wrap up major arcs cleanly and deliver the ending promised in the premise — NO new filler arcs."
 
         characters = list(project.characters.values_list("name", "role", "goals")[:8])
         cast_ctx = "\n".join(f"- {n} ({r}): {(g or '')[:120]}" for n, r, g in characters) or "- None listed."
@@ -971,8 +994,10 @@ class ArchitectPlannerAgent:
         prompt = (
             "TASK: ARCHITECT_PLAN_CHAPTER\n"
             f"Novel: {project.title} | Genre: {project.genre} | Tone: {project.tone}\n"
+            f"Core Premise & Promise (MUST deliver within total chapter count):\n{(project.premise or '').strip()[:600]}\n"
             f"Setting: {setting}\n"
-            f"Chapter Number: {chapter.chapter_number} of {project.target_chapters}\n"
+            f"Chapter Number: {chapter.chapter_number} of {total_ch} ({pct}% through the entire novel)\n"
+            f"Story Pacing Mandate: {pacing_phase}\n"
             f"Target Words: ~{target_words}\n"
             f"{ledger_block}"
             f"{arc_summary_block}"
